@@ -1509,7 +1509,7 @@ if (distExists) {
 // JSON manifest only when running API-only (no dist).
 // We can't use app.get('/', ...) here because '*' already covers it.
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`[api] listening on http://${HOST === '0.0.0.0' ? '*' : HOST}:${PORT}`);
   if (!distExists) {
     console.log(`[api] (dev mode — no dist/ found, only API + health served)`);
@@ -1526,3 +1526,26 @@ app.listen(PORT, HOST, () => {
   // SIGTERM/SIGINT handlers; no further setup needed here.
   startScheduler();
 });
+
+// Graceful shutdown.
+//
+// Registering a SIGTERM handler replaces the runtime's default "terminate"
+// behaviour, so a process that installs one has to exit explicitly. The
+// scheduler installs one (it clears its timers) but deliberately does not
+// exit, because it does not own the HTTP server. Without the handler below
+// the container would ignore SIGTERM entirely and podman/docker would have
+// to SIGKILL it after the stop timeout — a 10-second hang on every restart
+// and every upgrade.
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[api] ${signal} received — shutting down`);
+  // Stop accepting new connections, let in-flight requests finish.
+  server.close(() => process.exit(0));
+  // A keep-alive connection would otherwise hold the server open; don't
+  // let that turn into an unbounded wait.
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

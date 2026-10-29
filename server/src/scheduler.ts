@@ -10,6 +10,9 @@
 //
 // Shutdown: both timers are cleared on SIGTERM / SIGINT. No resources
 // other than the two timers are held.
+//
+// Note this handler does NOT exit the process — it does not own the HTTP
+// server. index.ts registers the handler that closes the server and exits.
 
 import { getConfigValue } from './appConfig.ts';
 import { runLeaveDigest, runWeeklyLeaveReport } from './digest.ts';
