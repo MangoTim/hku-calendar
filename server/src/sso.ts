@@ -1,9 +1,9 @@
 // HKU SSO via Microsoft Entra ID (Azure AD). Phase 7b — full round-trip:
 //   - GET /api/sso/login     → if all config is available, 302-redirects to
 //                              the Azure AD /authorize endpoint (Auth Code +
-//                              client_secret flow). Otherwise returns a
-//                              friendly 503 HTML page so the front-end
-//                              button doesn't 404.
+//                              client_secret + PKCE/S256 flow). Otherwise
+//                              returns a friendly 503 HTML page so the
+//                              front-end button doesn't 404.
 //   - GET /api/sso/callback  → exchanges ?code for tokens, verifies the
 //                              id_token signature against the Azure AD
 //                              JWKS endpoint, renders a "you're signed in
@@ -26,6 +26,7 @@ import * as jose from 'jose';
 import { getSsoConfig, type SsoDbConfig } from './ssoConfig.ts';
 import { recordSsoOidByEmail } from './ssoUsers.ts';
 import { COOKIE_SECRET } from './cookieSecret.ts';
+import { cookieSecure } from './cookiePolicy.ts';
 import { logAudit, logSystem } from './audit.ts';
 
 const REDIRECT_URI  = process.env.SSO_REDIRECT_URI;
@@ -62,12 +63,25 @@ export function initSso(app: Express): void {
       res.status(503).send(pendingHtml());
       return;
     }
-    // Real Azure AD redirect (Auth Code + client_secret, server-side flow).
+    // Real Azure AD redirect (Auth Code + client_secret + PKCE, server-side
+    // flow). PKCE binds the authorisation code to this browser session: even
+    // if an attacker manages to inject a code into the callback, the token
+    // exchange fails without the verifier that only this browser holds.
     const state = randomState();
+    const codeVerifier = randomCodeVerifier();
+    const codeChallenge = await pkceChallenge(codeVerifier);
     setCookie(res, 'sso_state', state, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: true,
+      secure: cookieSecure(req),
+      maxAge: 5 * 60 * 1000
+    });
+    // The verifier travels in a short-lived, HttpOnly cookie — the same
+    // channel as the state cookie, and cleared on use.
+    setCookie(res, 'sso_pkce', codeVerifier, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: cookieSecure(req),
       maxAge: 5 * 60 * 1000
     });
     const url = new URL(`https://login.microsoftonline.com/${cfg.tenantId}/oauth2/v2.0/authorize`);
@@ -77,6 +91,8 @@ export function initSso(app: Express): void {
     url.searchParams.set('response_mode', 'query');
     url.searchParams.set('scope', 'openid profile email User.Read');
     url.searchParams.set('state', state);
+    url.searchParams.set('code_challenge', codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
     res.redirect(url.toString());
   });
 
@@ -132,6 +148,29 @@ export function initSso(app: Express): void {
     // Single-use: clear the state cookie now that we've consumed it.
     clearCookie(res, 'sso_state');
 
+    // The PKCE verifier is the second half of the binding. It must be
+    // present — a callback without it is either a stale tab or an attempt
+    // to redeem a code that was minted for a different session.
+    const codeVerifier = readCookie(req, 'sso_pkce');
+    if (!codeVerifier) {
+      await logAudit({
+        actorUsername: 'anonymous',
+        actorUserId: null,
+        actionType: 'SSO_LOGIN_FAILURE',
+        resourceType: 'sso',
+        summary: 'PKCE verifier missing at callback (stale or forged request)',
+        ipAddress: ip,
+        success: false
+      });
+      res.status(400).send(errorHtml(
+        'Sign-in session expired',
+        'The PKCE verifier for this sign-in attempt was missing — the sign-in was started in a different ' +
+        'browser session or too long ago. Please start the sign-in again.'
+      ));
+      return;
+    }
+    clearCookie(res, 'sso_pkce');
+
     // 3. Exchange code for tokens.
     let tokens: { id_token: string; access_token?: string; expires_in?: number };
     try {
@@ -144,6 +183,7 @@ export function initSso(app: Express): void {
             client_id: cfg.clientId,
             client_secret: cfg.clientSecret,
             code,
+            code_verifier: codeVerifier,
             redirect_uri: REDIRECT_URI!,
             grant_type: 'authorization_code',
             scope: 'openid profile email User.Read'
@@ -223,7 +263,7 @@ export function initSso(app: Express): void {
     setCookie(res, 'sso_session', sessionJwt, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: true,
+      secure: cookieSecure(req),
       maxAge: 8 * 60 * 60 * 1000,
       path: '/'
     });
@@ -299,6 +339,26 @@ function randomState(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** RFC 7636 code verifier: 43–128 characters from the unreserved set.
+ *  32 random bytes base64url-encoded gives 43 characters. */
+function randomCodeVerifier(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return base64Url(bytes);
+}
+
+/** RFC 7636 code challenge: BASE64URL(SHA256(verifier)). */
+async function pkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64Url(new Uint8Array(digest));
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 // Minimal cookie helpers — avoid pulling in cookie-parser for two reads

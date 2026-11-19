@@ -3,6 +3,7 @@
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../contexts/AuthContext';
+import { useRecordsRev } from '../contexts/RecordsContext';
 import { Tasks } from '../lib/tasks';
 import { TASK_SETTINGS } from '../lib/data';
 import { fmt, escapeHtml, todayISO, addDaysISO } from '../lib/app';
@@ -10,6 +11,9 @@ import type { Task as TaskRec } from '../lib/types';
 
 export function TasksMy() {
   const { user } = useAuth();
+  // Re-read the tasks when the shared copy changes — a task assigned to
+  // this user in another browser has to appear here.
+  useRecordsRev();
   const N = TASK_SETTINGS.taskDeadlineAlertDays;
   const today = todayISO();
   const horizon = addDaysISO(today, N - 1);

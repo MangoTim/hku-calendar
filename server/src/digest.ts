@@ -26,6 +26,7 @@ import { getPool } from './db.ts';
 import { getConfigValue } from './appConfig.ts';
 import { logAudit, logSystem } from './audit.ts';
 import { sendLeaveDigest, sendWeeklyLeaveReport } from './email.ts';
+import { isoDateInZone, isoDateNDaysLater, resolveDeploymentTimezone } from './timezone.ts';
 
 export type DigestJob = 'DAILY_LEAVE_DIGEST' | 'WEEKLY_LEAVE_REPORT';
 
@@ -46,7 +47,8 @@ export interface RunDigestResult {
 // ---------------------------------------------------------------------------
 export async function runLeaveDigest(now: Date = new Date()): Promise<RunDigestResult> {
   const job: DigestJob = 'DAILY_LEAVE_DIGEST';
-  const runDate = isoDate(now);
+  const tz = await resolveDeploymentTimezone();
+  const runDate = isoDate(now, tz);
   const startedAt = new Date().toISOString();
 
   const claim = await claimRun(job, runDate);
@@ -58,7 +60,7 @@ export async function runLeaveDigest(now: Date = new Date()): Promise<RunDigestR
   try {
     const recipient = await recipientForJob(job);
     const { bookings, leave, bookingCount, leaveCount } =
-      await loadTeamDigestData(now);
+      await loadTeamDigestData(now, tz);
 
     if (!recipient) {
       await finishRun(job, runDate, 'EMPTY', 0, '');
@@ -130,7 +132,8 @@ export async function runLeaveDigest(now: Date = new Date()): Promise<RunDigestR
 // ---------------------------------------------------------------------------
 export async function runWeeklyLeaveReport(now: Date = new Date()): Promise<RunDigestResult> {
   const job: DigestJob = 'WEEKLY_LEAVE_REPORT';
-  const runDate = isoDate(now);
+  const tz = await resolveDeploymentTimezone();
+  const runDate = isoDate(now, tz);
   const startedAt = new Date().toISOString();
 
   const claim = await claimRun(job, runDate);
@@ -141,7 +144,7 @@ export async function runWeeklyLeaveReport(now: Date = new Date()): Promise<RunD
 
   try {
     const recipient = await recipientForJob(job);
-    const { grouped, total } = await loadWeeklyLeaveData(now);
+    const { grouped, total } = await loadWeeklyLeaveData(now, tz);
 
     if (!recipient) {
       await finishRun(job, runDate, 'EMPTY', 0, '');
@@ -159,8 +162,8 @@ export async function runWeeklyLeaveReport(now: Date = new Date()): Promise<RunD
       return `${g.date} (${g.count})\n${lines}`;
     }).join('\n');
 
-    const fromDate = isoDate(now);
-    const toDate   = isoDate(addDays(now, 13));
+    const fromDate = isoDate(now, tz);
+    const toDate   = isoDateNDaysLater(now, 13, tz);
 
     await sendWeeklyLeaveReport({
       to: recipient.email,
@@ -262,11 +265,11 @@ interface LeaveRow {
   team: string;
 }
 
-async function loadTeamDigestData(now: Date): Promise<{
+async function loadTeamDigestData(now: Date, tz: string): Promise<{
   bookings: BookingRow[]; leave: LeaveRow[];
   bookingCount: number; leaveCount: number;
 }> {
-  const date = isoDate(now);
+  const date = isoDate(now, tz);
   // Bookings: any booking on `date` whose status is CONFIRMED. The team
   // column is denormalised at mirror time so the digest doesn't need
   // to JOIN through users — keeps the query cheap.
@@ -289,12 +292,12 @@ async function loadTeamDigestData(now: Date): Promise<{
   return { bookings: b.rows, leave: l.rows, bookingCount: b.rowCount ?? 0, leaveCount: l.rowCount ?? 0 };
 }
 
-async function loadWeeklyLeaveData(now: Date): Promise<{
+async function loadWeeklyLeaveData(now: Date, tz: string): Promise<{
   grouped: { date: string; count: number; entries: LeaveRow[] }[];
   total: number;
 }> {
-  const from = isoDate(now);
-  const to   = isoDate(addDays(now, 13));
+  const from = isoDate(now, tz);
+  const to   = isoDateNDaysLater(now, 13, tz);
   const r = await getPool().query<LeaveRow & { start_date: string }>(
     `SELECT start_date::text AS start_date, type, note, display_name, team
        FROM leave_records
@@ -355,17 +358,10 @@ async function finishRun(
 // ---------------------------------------------------------------------------
 // Date helpers
 // ---------------------------------------------------------------------------
-function isoDate(d: Date): string {
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-function addDays(d: Date, n: number): Date {
-  const c = new Date(d.getTime());
-  c.setUTCDate(c.getUTCDate() + n);
-  return c;
+/** The calendar day an instant belongs to, in the deployment timezone.
+ *  A digest run belongs to the day the recipients see, not to the UTC day. */
+function isoDate(d: Date, tz: string): string {
+  return isoDateInZone(d, tz);
 }
 
 // ---------------------------------------------------------------------------

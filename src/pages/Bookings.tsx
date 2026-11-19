@@ -10,6 +10,7 @@ import { Bookings, localISO } from '../lib/bookings';
 import { Rooms } from '../lib/rooms';
 import { fmt, escapeHtml, todayISO } from '../lib/app';
 import type { Booking } from '../lib/types';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 type View = 'day' | 'week' | 'month';
 const VIEW_KEY = 'engg_intranet_pref_view_calendar';
@@ -20,6 +21,7 @@ function getPrefView(): View | null {
 }
 
 export function BookingsPage() {
+  useRecordsRev();
   const { user, ROLE } = useAuth();
   const { users } = useUsers();
   const [params, setParams] = useSearchParams();
@@ -479,12 +481,14 @@ function BookingQuickModal({
     if (v >= end) setEnd(addMinutes(v, 30));
   };
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!purpose.trim()) { setError('Subject is required.'); return; }
     if (start >= end)    { setError('End time must be after start time.'); return; }
-    const created = Bookings.create({
+    // Awaited: the server owns the ref of a new booking, so the record
+    // we navigate to is the one the database holds.
+    const created = await Bookings.create({
       roomId: room,
       date: d,
       startTime: start,

@@ -6,20 +6,21 @@
 import { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import type { User } from '../lib/types';
-import { UserAdmin } from '../lib/userAdmin';
+import { UserAdmin, USERS_CHANGED_EVENT, setDbDirectory } from '../lib/userAdmin';
 import { SsoUsers } from '../lib/api/ssoUsers';
+import { AppUsers } from '../lib/api/users';
 import { useAuth } from './AuthContext';
 
 interface UsersCtx {
-  /** Merged list: seed USERS (with overrides) + LS-created + SSO. */
+  /** Merged list: seed USERS (with overrides) + LS-created + server directory + SSO. */
   users: User[];
   /** Convenience: search by numeric id across all sources. */
   findById: (id: number | null | undefined) => User | undefined;
   /** Case-insensitive email match across all sources. */
   findByEmail: (email: string | null | undefined) => User | undefined;
-  /** True while the SSO allowlist fetch is in flight. */
+  /** True while the directory fetch is in flight. */
   loading: boolean;
-  /** Force a re-read of the SSO allowlist (e.g. after admin CRUD). */
+  /** Force a re-read of both directories (e.g. after admin CRUD). */
   reload: () => Promise<void>;
 }
 
@@ -29,8 +30,29 @@ export function UsersProvider({ children }: { children: ReactNode }) {
   const { session } = useAuth();
   const [ssoUsers, setSsoUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
+  // Bumped whenever the admin-managed local records change (userAdmin
+  // fires USERS_CHANGED_EVENT) so the directory re-reads localStorage.
+  // Without it the merged list would stay stale until a page reload —
+  // a user created in /admin/users would not appear on /login.
+  const [localRev, setLocalRev] = useState(0);
 
   const reload = useCallback(async () => {
+    // The LOCAL/DEMO directory first: it is public, so it answers even
+    // before anybody is signed in. This is what puts an admin-created
+    // account on the /login picker of a fresh browser — it used to be
+    // written to one browser's localStorage and nowhere else.
+    try {
+      const r = await AppUsers.directory();
+      setDbDirectory(r.users);
+      // Accounts this browser created that the server has never seen are
+      // pushed up now, so they reach every other browser's /login picker.
+      // Without this they would live in this browser's localStorage only
+      // — which is how "the user I added is not in the database" happened.
+      await UserAdmin.pushLocalToServer();
+    } catch {
+      // The server is unreachable — the browser's own copy (seed +
+      // LS-created) stays in use.
+    }
     try {
       // `directory` (not `list`) — the directory endpoint is open to any
       // signed-in user so a non-admin SSO user (USER / TASK_MANAGER /
@@ -50,6 +72,19 @@ export function UsersProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => { reload(); }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Re-read the local (seed + admin-created) records when they change:
+  // the custom event fires in this tab, the `storage` event fires in
+  // other tabs (both are cheap and idempotent).
+  useEffect(() => {
+    const bump = () => setLocalRev(v => v + 1);
+    window.addEventListener(USERS_CHANGED_EVENT, bump);
+    window.addEventListener('storage', bump);
+    return () => {
+      window.removeEventListener(USERS_CHANGED_EVENT, bump);
+      window.removeEventListener('storage', bump);
+    };
+  }, []);
+
   // Re-fetch the directory whenever the session userId changes — covers
   // the bootstrap case where the very first directory() call 401'd
   // because no session cookie was present yet (cold visit to /sso-finish,
@@ -64,7 +99,7 @@ export function UsersProvider({ children }: { children: ReactNode }) {
     // the array order dense so a later `find` that wins on later positions
     // (SSO) takes precedence — this matters for id collisions.
     return [...seed, ...ssoUsers];
-  }, [ssoUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ssoUsers, localRev]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const findById = useCallback((id: number | null | undefined): User | undefined => {
     if (id == null) return undefined;

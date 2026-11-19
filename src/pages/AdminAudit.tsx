@@ -55,7 +55,7 @@ export function AdminAudit() {
         <div>
           <h1>Audit trail</h1>
           <div className="page-header__sub">
-            {rows.length} events from <code>192.168.147.103/engg_intranet.audit_events</code> · proxied via <code>/api</code>
+            {rows.length} events from the <code>audit_events</code> table in the intranet database · served via <code>/api</code>
           </div>
         </div>
         <div className="page-header__actions">

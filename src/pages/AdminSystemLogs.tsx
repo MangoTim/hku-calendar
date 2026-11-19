@@ -71,7 +71,7 @@ export function AdminSystemLogs() {
         <div>
           <h1>System logs</h1>
           <div className="page-header__sub">
-            {rows.length} entries from <code>192.168.147.103/engg_intranet.system_logs</code>
+            {rows.length} entries from the <code>system_logs</code> table in the intranet database
           </div>
         </div>
         <div className="page-header__actions">

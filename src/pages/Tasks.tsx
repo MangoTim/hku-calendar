@@ -5,6 +5,7 @@ import { useSearchParams, Link } from 'react-router-dom';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../contexts/AuthContext';
 import { useUsers } from '../contexts/UsersContext';
+import { useRecordsRev } from '../contexts/RecordsContext';
 import { Tasks } from '../lib/tasks';
 import { fmt, escapeHtml, todayISO } from '../lib/app';
 import type { Task as TaskRec, TaskStatus, TaskPriority, User } from '../lib/types';
@@ -33,10 +34,17 @@ export function TasksPage() {
   const { users } = useUsers();
   const [params, setParams] = useSearchParams();
   const saved = useMemo(loadDefaults, []);
+  // Re-render when the record modules change — the task list is folded
+  // back in from the database, and a task assigned to somebody else has
+  // to appear here without a manual reload.
+  useRecordsRev();
 
   const initial: Filters = {
     scope:    (params.get('scope') as Scope) || saved.scope    || (ROLE.isUpper() ? 'TEAM' : 'MINE'),
-    status:   (params.get('status') as TaskStatus | 'ALL') || saved.status    || 'OPEN',
+    // 'ALL' by default: a task created with an initial progress above 0
+    // is IN_PROGRESS, and the old 'OPEN' default hid it from the list
+    // the moment it was assigned.
+    status:   (params.get('status') as TaskStatus | 'ALL') || saved.status    || 'ALL',
     priority: (params.get('priority') as TaskPriority | 'ALL') || saved.priority || 'ALL',
     team:     params.get('team') || saved.team || (ROLE.isUpper() ? 'ALL' : user!.team),
     assigneeId: params.get('assigneeId') ? Number(params.get('assigneeId')) : (saved.assigneeId ?? null),
@@ -45,6 +53,17 @@ export function TasksPage() {
 
   const [filters, setFilters] = useState<Filters>(initial);
   const [savedFlash, setSavedFlash] = useState(false);
+  // Confirmation left behind by the task form: "Task X was assigned to Y".
+  const [createdFlash, setCreatedFlash] = useState<string | null>(() => {
+    try { return sessionStorage.getItem('taskListFlash'); } catch { return null; }
+  });
+
+  useEffect(() => {
+    if (!createdFlash) return;
+    try { sessionStorage.removeItem('taskListFlash'); } catch { /* ignore */ }
+    const t = setTimeout(() => setCreatedFlash(null), 8000);
+    return () => clearTimeout(t);
+  }, [createdFlash]);
 
   useEffect(() => {
     const next: Record<string, string> = {
@@ -175,6 +194,12 @@ export function TasksPage() {
         <Link className="btn btn--sm" to="/tasks/mine">My tasks</Link>
       </div>
 
+      {createdFlash && (
+        <div className="alert alert--success" role="status">
+          ✅ {escapeHtml(createdFlash)}
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="card empty">No tasks match your filters.</div>
       ) : filters.view === 'cards' ? (
@@ -212,8 +237,11 @@ function applyFilters(all: TaskRec[], f: Filters, users: User[], myUserId: numbe
     if (f.scope === 'MINE' && t.assigneeId !== myUserId) return false;
     if (f.scope === 'TEAM') {
       const u = users.find(x => x.id === t.assigneeId);
-      if (!u) return false;
-      if (f.team !== 'ALL' && u.team !== f.team) return false;
+      // An assignee this browser does not know (a colleague whose record
+      // has not reached this directory yet) must NOT make the task
+      // disappear — that is how assigned tasks went missing. Keep it and
+      // let the row show the raw id.
+      if (u && f.team !== 'ALL' && u.team !== f.team) return false;
     }
     if (f.assigneeId && t.assigneeId !== f.assigneeId) return false;
     return true;
@@ -262,8 +290,8 @@ function TaskRow({ t }: { t: TaskRec }) {
         {isOverdue && <> <span className="badge badge--danger">overdue</span></>}
       </td>
       <td>
-        {escapeHtml(u?.displayName || '—')}{' '}
-        <span className="text-muted text-sm">({escapeHtml(u?.team || '')})</span>
+        {escapeHtml(u?.displayName || `Unknown (id ${t.assigneeId})`)}{' '}
+        <span className="text-muted text-sm">({escapeHtml(u?.team || '—')})</span>
       </td>
       <td><span className={`badge badge--${pm.color}`}>{pm.label}</span></td>
       <td><span className={`badge badge--${sm.color}`}>{sm.label}</span></td>
@@ -306,7 +334,7 @@ function TaskCard({ t }: { t: TaskRec }) {
       </div>
       <div className="task-card__meta">
         <span><span className={`badge badge--${sm.color}`}>{sm.label}</span> {t.progressPercent}%</span>
-        <span className="text-muted">@ {escapeHtml(u?.displayName || '—')}</span>
+        <span className="text-muted">@ {escapeHtml(u?.displayName || `Unknown (id ${t.assigneeId})`)}</span>
         <span className={isOverdue ? 'text-danger' : 'text-muted'}>
           {t.dueDate ? `Due ${fmt.dateLong(t.dueDate)}` : ''}{isOverdue ? ' ⚠' : ''}
         </span>

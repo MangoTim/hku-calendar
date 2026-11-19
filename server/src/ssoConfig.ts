@@ -8,6 +8,7 @@
 // collapses to a single GOOD/FAIL summary for the FE badge.
 
 import { getPool } from './db.ts';
+import { decryptSecret, encryptSecret, isEncrypted } from './secretBox.ts';
 
 export type SsoMode = 'LOCAL' | 'MIXED' | 'SSO';
 export type DirectoryMode = 'DEMO' | 'GRAPH';
@@ -19,7 +20,9 @@ export interface SsoDbConfig {
   tenantId: string;
   authorityUrl: string;
   clientId: string;
-  /** Plaintext. Never returned to the FE — masked client-side before send. */
+  /** Plaintext, decrypted on read. Never returned to the FE — masked
+   *  client-side before send. At rest it is sealed with AES-256-GCM
+   *  (see secretBox.ts). */
   clientSecret: string;
   lastTestedAt: string | null;
   lastTestResult: 'GOOD' | 'FAIL' | null;
@@ -69,7 +72,7 @@ export async function saveSsoConfig(
            client_id=$5, client_secret=$6, updated_at=NOW(), updated_by=$7
        WHERE id=1`,
       [input.mode, input.directoryMode, input.tenantId, input.authorityUrl,
-       input.clientId, input.clientSecret!, updatedBy]
+       input.clientId, encryptSecret(input.clientSecret!), updatedBy]
     );
   } else {
     await getPool().query(
@@ -210,10 +213,43 @@ function rowToConfig(r: any): SsoDbConfig {
     tenantId: r.tenant_id ?? '',
     authorityUrl: r.authority_url ?? '',
     clientId: r.client_id ?? '',
-    clientSecret: r.client_secret ?? '',
+    // Sealed at rest (AES-256-GCM); legacy plaintext rows decrypt to
+    // themselves and are migrated by migratePlaintextSecret() on boot.
+    // A decryption failure (SSO_COOKIE_SECRET rotated since the secret was
+    // saved) must not take the whole admin page down — the operator is told
+    // to re-enter the secret instead.
+    clientSecret: safeDecrypt(r.client_secret ?? ''),
     lastTestedAt: testedAt ?? null,
     lastTestResult: r.last_test_result ?? null,
     // pg returns JSONB as already-parsed objects; coerce to string[] for the FE
     lastTestSteps: Array.isArray(r.last_test_steps) ? (r.last_test_steps as string[]) : null
   };
+}
+
+/**
+ * Re-seal a client secret that was stored as plaintext by an older build.
+ *
+ * Runs once at boot. Idempotent — a row that is already sealed is left
+ * alone. Returns true when a row was migrated.
+ */
+export async function migratePlaintextSecret(): Promise<boolean> {
+  const r = await getPool().query('SELECT client_secret FROM sso_config WHERE id = 1');
+  const stored = String(r.rows[0]?.client_secret ?? '');
+  if (!stored || isEncrypted(stored)) return false;
+  await getPool().query(
+    'UPDATE sso_config SET client_secret = $1, updated_at = NOW() WHERE id = 1',
+    [encryptSecret(stored)]
+  );
+  return true;
+}
+
+/** Decrypt a stored secret without letting a failure bubble up to the
+ *  caller. Returns '' when the secret cannot be unsealed. */
+function safeDecrypt(stored: string): string {
+  try {
+    return decryptSecret(stored);
+  } catch (e) {
+    console.error('[sso-config] could not unseal the client secret:', (e as Error).message);
+    return '';
+  }
 }

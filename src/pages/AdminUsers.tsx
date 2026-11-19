@@ -33,7 +33,7 @@ type SourceFilter = 'ALL' | 'LOCAL' | 'DEMO' | 'SSO';
 type RoleFilter = AppRoleT | 'ALL';
 
 export function AdminUsers() {
-  const [, setRev] = useState(0);
+  const [rev, setRev] = useState(0);
   const [search, setSearch] = useState('');
   const [source, setSource] = useState<SourceFilter>('ALL');
   const [role, setRole] = useState<RoleFilter>('ALL');
@@ -63,8 +63,10 @@ export function AdminUsers() {
 
   const all = useMemo<AppUserT[]>(() => {
     // Seed users first (with overrides applied), then SSO users.
+    // `rev` is in the deps on purpose: UserAdmin.all() reads the shared
+    // directory, which changes when an admin edits or creates an account.
     return [...UserAdmin.all(), ...ssoUsers];
-  }, [ssoUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ssoUsers, rev]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const list = useMemo(() => {
     let l = all;
@@ -172,7 +174,7 @@ export function AdminUsers() {
             <table className="table table--hover">
               <thead>
                 <tr>
-                  <th>Name</th><th>Email</th><th>Team</th><th>Title</th>
+                  <th>Name</th><th>Email</th><th>Team / Location</th><th>Title</th>
                   <th>Role</th><th>Source</th><th>Status</th><th></th>
                 </tr>
               </thead>
@@ -226,34 +228,42 @@ function Row({
   const isLsCreated = !isSso && !isSeed;
   const [editing, setEditing] = useState(false);
   const [registeringSso, setRegisteringSso] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   const onToggleEnabled = async () => {
-    if (isSso) {
-      await SsoUsers.update(u.id, { enabled: !u.enabled });
-      await onSsoChanged();
-    } else if (isLsCreated) {
-      // Persistence for LS-created users happens inside setEnabled: we
-      // mutate the stored record via a delete-then-recreate, which is fine
-      // because the only mutable field on LS-created rows is `enabled`.
-      const toggled = UserAdmin.toggleCreatedEnabled(u.id, !u.enabled);
-      if (toggled) onChange();
-    } else {
-      UserAdmin.setEnabled(u.id, !u.enabled);
-      onChange();
+    setBusy(true);
+    try {
+      if (isSso) {
+        await SsoUsers.update(u.id, { enabled: !u.enabled });
+        await onSsoChanged();
+      } else if (isLsCreated) {
+        await UserAdmin.toggleCreatedEnabled(u.id, !u.enabled);
+        onChange();
+      } else {
+        await UserAdmin.setEnabled(u.id, !u.enabled);
+        onChange();
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
   const onChangeRole = async (e: React.ChangeEvent<HTMLSelectElement>) => {
     const next = e.target.value as AppRoleT;
-    if (isSso) {
-      await SsoUsers.update(u.id, { role: next });
-      await onSsoChanged();
-    } else if (isLsCreated) {
-      const updated = UserAdmin.setCreatedRole(u.id, next);
-      if (updated) onChange();
-    } else {
-      UserAdmin.setRole(u.id, next);
-      onChange();
+    setBusy(true);
+    try {
+      if (isSso) {
+        await SsoUsers.update(u.id, { role: next });
+        await onSsoChanged();
+      } else if (isLsCreated) {
+        await UserAdmin.setCreatedRole(u.id, next);
+        onChange();
+      } else {
+        await UserAdmin.setRole(u.id, next);
+        onChange();
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -264,7 +274,7 @@ function Row({
       await onSsoChanged();
     } else if (isLsCreated) {
       if (!confirm(`Delete local user "${u.displayName}"? This cannot be undone.`)) return;
-      UserAdmin.deleteLocalUser(u.id);
+      await UserAdmin.deleteLocalUser(u.id);
       onChange();
     }
   };
@@ -316,13 +326,16 @@ function Row({
             : <span className="badge badge--danger">Disabled</span>}
         </td>
         <td className="actions">
-          <button className="btn btn--ghost btn--sm" onClick={onToggleEnabled}>
+          <button className="btn btn--ghost btn--sm" onClick={onToggleEnabled} disabled={busy}>
             {u.enabled ? 'Disable' : 'Enable'}
           </button>
+          {' '}
+          {/* Every row can be opened and edited — the location (team),
+              title, role and enabled flag all take effect on save and
+              show up in the overview straight away. */}
+          <button className="btn btn--ghost btn--sm" onClick={() => setEditing(true)}>Edit</button>
           {isSso ? (
             <>
-              {' '}
-              <button className="btn btn--ghost btn--sm" onClick={() => setEditing(true)}>Edit</button>
               {' '}
               <button className="btn btn--ghost btn--sm" style={{ color: 'var(--color-danger)' }} onClick={onDelete}>Delete</button>
             </>
@@ -348,6 +361,13 @@ function Row({
           onSaved={async () => { setEditing(false); await onSsoChanged(); }}
         />
       )}
+      {editing && !isSso && (
+        <EditLocalUserModal
+          u={u}
+          onClose={() => setEditing(false)}
+          onSaved={async () => { setEditing(false); onChange(); }}
+        />
+      )}
       {registeringSso && !isSso && (
         <RegisterLocalForSsoModal
           u={u}
@@ -359,9 +379,10 @@ function Row({
   );
 }
 
-/** Add a brand-new LOCAL user — persisted to LS only (no DB). The
- *  admin can later click "+ Allow SSO" on this row to register them in
- *  the SSO allowlist with their email. */
+/** Add a brand-new LOCAL user — persisted to the shared directory, so
+ *  the account shows up on the /login picker of EVERY browser (not just
+ *  the one the admin used). The admin can later click "+ Allow SSO" on
+ *  this row to register them in the SSO allowlist with their email. */
 function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
@@ -369,16 +390,26 @@ function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved:
   const [role, setRole] = useState<AppRoleT>('USER');
   const [team, setTeam] = useState('');
   const [title, setTitle] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const emailValid = !email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  const valid = displayName.trim().length > 0 && emailValid;
 
-  const onSubmit = () => {
-    if (!valid) return;
+  // The Save button stays clickable — the admin is told exactly what is
+  // still missing instead of being met with a dead button.
+  const missing: string[] = [];
+  if (!displayName.trim()) missing.push('Display name');
+  if (!emailValid) missing.push('a valid Email address');
+
+  const onSubmit = async () => {
+    if (missing.length > 0) {
+      setErr(`Still needed before saving: ${missing.join(', ')}.`);
+      return;
+    }
+    setSubmitting(true);
     setErr(null);
     try {
-      UserAdmin.createLocalUser({
+      await UserAdmin.createLocalUser({
         displayName: displayName.trim(),
         username: username.trim() || undefined,
         email: email.trim() || undefined,
@@ -386,18 +417,19 @@ function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved:
         team: team.trim() || 'Unassigned',
         title: title.trim()
       });
-      onSaved();
+      await onSaved();
     } catch (e: any) {
       setErr((e as Error)?.message || 'Failed to create');
+      setSubmitting(false);
     }
   };
 
   return (
     <ModalShell title="Add user" onClose={onClose}>
       <p className="text-muted text-sm" style={{ marginBottom: 12 }}>
-        Creates a new LOCAL user, persisted to this browser. They will appear
-        in the <code>/login</code> picker and can be promoted to SSO via
-        <code> + Allow SSO</code> later.
+        Creates a new LOCAL user in the shared directory. They appear in the
+        <code> /login</code> picker of every browser straight away, and can be
+        promoted to SSO via <code>+ Allow SSO</code> later.
       </p>
       <div className="form__row">
         <label className="form__label" htmlFor="localDisplayName">Display name <span style={{ color: 'var(--color-danger)' }}>*</span></label>
@@ -408,6 +440,9 @@ function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved:
           onChange={e => setDisplayName(e.target.value)}
           autoFocus
         />
+        {!displayName.trim() && (
+          <span className="form__hint" style={{ color: 'var(--color-danger)' }}>Required — the name shown in the directory and the picker.</span>
+        )}
       </div>
       <div className="form__row">
         <label className="form__label" htmlFor="localUsername">Username</label>
@@ -427,7 +462,7 @@ function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved:
           id="localEmail"
           className="form__input"
           type="email"
-          placeholder="name@rainbowtech.com.hk"
+          placeholder="name@engg.hku.hk"
           value={email}
           onChange={e => setEmail(e.target.value)}
           autoComplete="off"
@@ -474,9 +509,171 @@ function AddLocalUserModal({ onClose, onSaved }: { onClose: () => void; onSaved:
         />
       </div>
       {err && <div className="alert alert--danger" style={{ marginTop: 8 }}>{escapeHtml(err)}</div>}
+      {missing.length > 0 && (
+        <div className="alert alert--warning" style={{ marginTop: 8 }}>
+          Still needed: <strong>{escapeHtml(missing.join(', '))}</strong>
+        </div>
+      )}
       <div className="btn-row" style={{ marginTop: 16 }}>
-        <button className="btn" disabled={!valid} onClick={onSubmit}>Save</button>
-        <button className="btn btn--ghost" onClick={onClose}>Cancel</button>
+        <button className="btn" disabled={submitting} onClick={onSubmit}>
+          {submitting ? 'Saving…' : 'Save'}
+        </button>
+        <button className="btn btn--ghost" onClick={onClose} disabled={submitting}>Cancel</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+/** Edit a LOCAL/DEMO account — display name, username, email, team
+ *  (the location shown in the directory), title, role and the enabled
+ *  flag. Saved to the shared directory, so the change shows up in every
+ *  browser and in the overview as soon as it is saved. */
+function EditLocalUserModal({
+  u,
+  onClose,
+  onSaved
+}: {
+  u: AppUserT;
+  onClose: () => void;
+  onSaved: () => Promise<void> | void;
+}) {
+  const [displayName, setDisplayName] = useState(u.displayName);
+  const [username, setUsername] = useState(u.username);
+  const [email, setEmail] = useState(u.email ?? '');
+  const [role, setRole] = useState<AppRoleT>(u.role);
+  const [team, setTeam] = useState(u.team);
+  const [title, setTitle] = useState(u.title);
+  const [enabled, setEnabled] = useState(u.enabled !== false);
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const emailValid = !email.trim() || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const missing: string[] = [];
+  if (!displayName.trim()) missing.push('Display name');
+  if (!username.trim()) missing.push('Username');
+  if (!emailValid) missing.push('a valid Email address');
+
+  const onSubmit = async () => {
+    if (missing.length > 0) {
+      setErr(`Still needed before saving: ${missing.join(', ')}.`);
+      return;
+    }
+    setSubmitting(true);
+    setErr(null);
+    try {
+      await UserAdmin.updateLocalUser(u.id, {
+        displayName: displayName.trim(),
+        username: username.trim(),
+        email: email.trim(),
+        role,
+        team: team.trim() || 'Unassigned',
+        title: title.trim(),
+        enabled
+      });
+      await onSaved();
+    } catch (e: any) {
+      setErr((e as Error)?.message || 'Failed to save');
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ModalShell title={`Edit user — ${u.displayName}`} onClose={onClose}>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editDisplayName">Display name <span style={{ color: 'var(--color-danger)' }}>*</span></label>
+        <input
+          id="editDisplayName"
+          className="form__input"
+          value={displayName}
+          onChange={e => setDisplayName(e.target.value)}
+        />
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editUsername">Username <span style={{ color: 'var(--color-danger)' }}>*</span></label>
+        <input
+          id="editUsername"
+          className="form__input"
+          value={username}
+          onChange={e => setUsername(e.target.value)}
+          autoComplete="off"
+        />
+        <span className="form__hint text-muted">Used for sign-in on <code>/login</code>.</span>
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editEmail">Email</label>
+        <input
+          id="editEmail"
+          className="form__input"
+          type="email"
+          value={email}
+          onChange={e => setEmail(e.target.value)}
+          autoComplete="off"
+        />
+        {!emailValid && <div className="text-sm" style={{ color: 'var(--color-danger)' }}>Looks like an invalid email.</div>}
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editTeam">Team / Location</label>
+        <input
+          id="editTeam"
+          className="form__input"
+          placeholder="e.g. IT Admin, Accounts, Facilities"
+          value={team}
+          onChange={e => setTeam(e.target.value)}
+        />
+        <span className="form__hint text-muted">The location shown on the user record and used by the team filters.</span>
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editTitle">Title</label>
+        <input
+          id="editTitle"
+          className="form__input"
+          value={title}
+          onChange={e => setTitle(e.target.value)}
+        />
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editRole">Role</label>
+        <select
+          id="editRole"
+          className="form__select"
+          value={role}
+          onChange={e => setRole(e.target.value as AppRoleT)}
+        >
+          <option value="USER">User</option>
+          <option value="TASK_MANAGER">Task Manager</option>
+          <option value="ADMIN">Administrator</option>
+          <option value="AUDITOR">Auditor</option>
+        </select>
+        <span className="form__hint text-muted">
+          <RoleTip role={role} />
+        </span>
+      </div>
+      <div className="form__row">
+        <label className="form__label" htmlFor="editEnabled">Sign-in</label>
+        <select
+          id="editEnabled"
+          className="form__select"
+          value={enabled ? 'enabled' : 'disabled'}
+          onChange={e => setEnabled(e.target.value === 'enabled')}
+        >
+          <option value="enabled">Enabled — can sign in</option>
+          <option value="disabled">Disabled — cannot sign in</option>
+        </select>
+      </div>
+      {err && <div className="alert alert--danger" style={{ marginTop: 8 }}>{escapeHtml(err)}</div>}
+      {missing.length > 0 && (
+        <div className="alert alert--warning" style={{ marginTop: 8 }}>
+          Still needed: <strong>{escapeHtml(missing.join(', '))}</strong>
+        </div>
+      )}
+      <div className="text-muted text-sm" style={{ marginTop: 8 }}>
+        id: <code>{u.id}</code> · source: <code>{u.source}</code>
+      </div>
+      <div className="btn-row" style={{ marginTop: 16 }}>
+        <button className="btn" disabled={submitting} onClick={onSubmit}>
+          {submitting ? 'Saving…' : 'Save changes'}
+        </button>
+        <button className="btn btn--ghost" onClick={onClose} disabled={submitting}>Cancel</button>
       </div>
     </ModalShell>
   );
@@ -643,7 +840,7 @@ function RegisterLocalForSsoModal({
           id="registerSsoEmail"
           className="form__input"
           type="email"
-          placeholder={`${u.username}@rainbowtech.com.hk`}
+          placeholder={`${u.username}@engg.hku.hk`}
           value={email}
           onChange={e => setEmail(e.target.value)}
           autoComplete="off"
@@ -703,7 +900,7 @@ function FormFields(props: {
           id="ssoEmail"
           className="form__input"
           type="email"
-          placeholder="tim.wong@rainbowtech.com.hk"
+          placeholder="admin@engg.hku.hk"
           value={props.email}
           onChange={e => props.setEmail(e.target.value)}
           autoComplete="off"
@@ -760,6 +957,9 @@ function FormFields(props: {
 
 function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   return (
+    // The backdrop deliberately does NOT close the modal: a stray click
+    // outside the card used to dismiss it and throw away everything the
+    // admin had typed. The ✕ and Cancel buttons are the way out.
     <div
       role="dialog"
       aria-modal="true"
@@ -767,12 +967,10 @@ function ModalShell({ title, onClose, children }: { title: string; onClose: () =
         position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.6)',
         display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000
       }}
-      onClick={onClose}
     >
       <div
         className="card"
         style={{ width: 'min(560px, 92vw)', maxHeight: '90vh', overflow: 'auto' }}
-        onClick={e => e.stopPropagation()}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <h2 style={{ margin: 0 }}>{escapeHtml(title)}</h2>

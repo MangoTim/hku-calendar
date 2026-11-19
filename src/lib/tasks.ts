@@ -1,11 +1,30 @@
 // Tasks module — port of static /assets/js/tasks.js
 // CRUD · progress timeline · status transitions · due-soon
+//
+// Persistence: the database is the durable copy (see api/tasks.ts), the
+// browser's localStorage is a cache of it. That is what makes a task an
+// admin assigns to a colleague show up in THAT colleague's browser —
+// the task list used to live in one browser's localStorage only, so a
+// task assigned to somebody else was invisible to them.
+//
+// The server owns the numeric id: the bundled fixtures are 1..10 and
+// every task created from now on gets an id from the server sequence
+// (1000 up), so two browsers address the same task by the same number.
 import type { Task as TaskRecord, TaskStatus, TaskPriority, TaskProgress as TaskProgressRec } from './types';
-import { TASKS, TASK_PROGRESS, TASK_SETTINGS, USERS } from './data';
+import { TASKS, TASK_PROGRESS, TASK_SETTINGS } from './data';
 import { todayISO, addDaysISO } from './app';
+import { emitAudit } from './audit';
+import { TaskMirror } from './api/tasks';
+import { notifyRecordsChanged } from './recordsEvent';
+import { UserAdmin } from './userAdmin';
 
 const LS_KEY_TASKS = 'engg_user_tasks';
 const LS_KEY_PROG  = 'engg_user_task_progress';
+
+/** Ids from this up belong to rows the server owns (task_records_id_seq
+ *  starts at 1000). Below it are the bundled fixtures (1..10) and rows a
+ *  browser created before the server knew about tasks. */
+const FIRST_SERVER_TASK_ID = 1000;
 
 // ---------------- Priority / status catalogues ----------------
 interface Meta { code: TaskStatus | TaskPriority; label: string; color: string; }
@@ -73,6 +92,56 @@ export const Tasks = {
     return this.all().reduce((acc, t) => Math.max(acc, t.id || 0), 0) + 1;
   },
 
+  /** Write a task into the browser cache and announce the change so the
+   *  task list re-renders. */
+  writeThrough(task: TaskRecord): void {
+    const list = mergeWithUser([], loadUserTasks());
+    const i = list.findIndex(t => t.id === task.id);
+    if (i >= 0) list[i] = task;
+    else list.push(task);
+    persistUserTasks(list);
+    notifyRecordsChanged();
+  },
+
+  /** Fold the rows read back from the database into the browser cache.
+   *  The server copy wins for a task it knows about; a task the server
+   *  has never seen (a write that never made it up) is pushed back up
+   *  so a failed request does not lose it. */
+  mergeServer(rows: TaskRecord[]): void {
+    const byId = new Map<number, TaskRecord>();
+    for (const t of loadUserTasks()) byId.set(t.id, t);
+    const serverIds = new Set<number>();
+    for (const row of rows) {
+      serverIds.add(row.id);
+      byId.set(row.id, row);
+    }
+    for (const [id, t] of byId) {
+      if (serverIds.has(id)) continue;
+      if (id >= FIRST_SERVER_TASK_ID) {
+        // The server knows this id but has not got this version of it —
+        // push the newer copy up.
+        void TaskMirror.update(id, t);
+      } else {
+        // A row from before the server knew about tasks: re-create it so
+        // it gets a server id and every browser can see it.
+        void this.republish(t);
+      }
+    }
+    persistUserTasks(Array.from(byId.values()));
+    notifyRecordsChanged();
+  },
+
+  /** Re-create a browser-local task on the server and swap the local row
+   *  for the one the server numbered. */
+  async republish(task: TaskRecord): Promise<void> {
+    const serverId = await TaskMirror.create(task);
+    if (serverId == null) return;  // the server is down — retried on the next refresh
+    const list = mergeWithUser([], loadUserTasks()).filter(t => t.id !== task.id);
+    list.push({ ...task, id: serverId });
+    persistUserTasks(list);
+    notifyRecordsChanged();
+  },
+
   progressAll(): TaskProgressRec[] {
     const userProg = loadUserProgress();
     const byIdLocal = new Map<number, TaskProgressRec>();
@@ -118,9 +187,23 @@ export const Tasks = {
     return { ok: true };
   },
 
-  create(input: Omit<TaskRecord, 'id' | 'createdAt' | 'completionNote' | 'completedAt'> & { completionNote?: string; completedAt?: string | null }): TaskRecord {
-    const list = loadUserTasks();
-    const id = this.nextId();
+  /** Create a task. The server assigns the id so every browser addresses
+   *  it by the same number; when the server cannot be reached the task
+   *  still lands in the browser cache with a local id. */
+  async create(input: Omit<TaskRecord, 'id' | 'createdAt' | 'completionNote' | 'completedAt'> & { completionNote?: string; completedAt?: string | null }): Promise<TaskRecord> {
+    const serverId = await TaskMirror.create({
+      title: input.title,
+      description: input.description || '',
+      status: input.status,
+      priority: input.priority,
+      dueDate: input.dueDate,
+      assignedById: input.assignedById,
+      assigneeId: input.assigneeId,
+      progressPercent: input.progressPercent ?? 0,
+      completionNote: input.completionNote || '',
+      completedAt: input.completedAt ?? null
+    });
+    const id = serverId ?? this.nextId();
     const full: TaskRecord = {
       ...input,
       id,
@@ -128,8 +211,13 @@ export const Tasks = {
       completionNote: input.completionNote || '',
       completedAt: input.status === 'DONE' ? (input.completedAt || new Date().toISOString()) : null
     };
-    list.push(full);
-    persistUserTasks(list);
+    this.writeThrough(full);
+    emitAudit({
+      actionType: 'TASK_CREATE',
+      resourceType: 'task',
+      resourceId: full.id,
+      summary: `created task "${full.title}" (status=${full.status}, assignee=${full.assigneeId ?? 'unassigned'})`
+    });
     return full;
   },
 
@@ -155,6 +243,15 @@ export const Tasks = {
       userList.push(merged);
     }
     persistUserTasks(userList);
+    notifyRecordsChanged();
+    // Push the same change to the shared copy so the assignee sees it.
+    void TaskMirror.update(merged.id, merged);
+    emitAudit({
+      actionType: 'TASK_UPDATE',
+      resourceType: 'task',
+      resourceId: merged.id,
+      summary: `updated task "${merged.title}" (fields=${Object.keys(patch).join(',') || 'none'})`
+    });
     return merged;
   },
 
@@ -177,7 +274,15 @@ export const Tasks = {
 
     const status = this.statusFromProgress(args.progressPercent);
     const completionNote = args.progressPercent === 100 ? (args.note || '') : (target.completionNote || '');
-    return this.update(taskId, { progressPercent: args.progressPercent, status, completionNote });
+    const updated = this.update(taskId, { progressPercent: args.progressPercent, status, completionNote });
+    emitAudit({
+      actionType: 'TASK_PROGRESS',
+      resourceType: 'task',
+      resourceId: Number(taskId),
+      summary: `task "${target.title}" progress ${from}% → ${args.progressPercent}% (status=${status})` +
+        (args.note ? ` — "${args.note}"` : '')
+    });
+    return updated;
   },
 
   // Update the note on the most recent progress entry (same %, no new timeline dot).
@@ -258,7 +363,9 @@ export const Tasks = {
       if (!includeDone && task.status === 'DONE') return false;
       if (userId != null && task.assigneeId !== Number(userId)) return false;
       if (team && team !== 'ALL') {
-        const u = USERS.find(x => x.id === task.assigneeId);
+        // The directory (seed + admin-created + SSO), not the bundle, so
+        // a task assigned to a colleague added by the admin still resolves.
+        const u = UserAdmin.all().find(x => x.id === task.assigneeId);
         if (!u || u.team !== team) return false;
       }
       return true;

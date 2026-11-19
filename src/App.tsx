@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { UsersProvider } from './contexts/UsersContext';
 import { HolidayProvider } from './contexts/HolidayContext';
+import { RecordsProvider } from './contexts/RecordsContext';
 import { AppShell } from './components/AppShell';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
@@ -75,6 +76,7 @@ export default function App() {
     <AuthProvider>
       <UsersProvider>
         <HolidayProvider>
+        <RecordsProvider>
         <BrowserRouter>
           <Routes>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
@@ -231,6 +233,7 @@ export default function App() {
           } />
           </Routes>
         </BrowserRouter>
+        </RecordsProvider>
         </HolidayProvider>
       </UsersProvider>
     </AuthProvider>

@@ -6,6 +6,7 @@ import { AppShell } from '../components/AppShell';
 import { useAuth } from '../contexts/AuthContext';
 import { useUsers } from '../contexts/UsersContext';
 import { useHoliday } from '../contexts/HolidayContext';
+import { useRecordsRev } from '../contexts/RecordsContext';
 import { Tasks } from '../lib/tasks';
 import { fmt, escapeHtml, todayISO } from '../lib/app';
 import type { TaskProgress as TaskProgressRec } from '../lib/types';
@@ -24,6 +25,9 @@ export function TaskDetail() {
   const { findById } = useUsers();
   const { holidayName } = useHoliday();
   const [, setRev] = useState(0);
+  // Re-read the task when the shared copy changes (a colleague updated
+  // it in another browser).
+  useRecordsRev();
   const [flash, setFlash] = useState<Flash | null>(() => {
     try { return JSON.parse(sessionStorage.getItem('detailFlash') || 'null'); }
     catch { return null; }

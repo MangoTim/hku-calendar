@@ -352,7 +352,7 @@ function ProfileEditor({ user, onSaved }: { user: User; onSaved: () => void }) {
               type="email"
               value={email}
               onChange={e => setEmail(e.target.value)}
-              placeholder="name@rainbowtech.com.hk"
+              placeholder="name@engg.hku.hk"
               autoComplete="email"
               maxLength={128}
             />

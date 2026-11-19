@@ -20,7 +20,13 @@
 //     audit history and would be corrupted by a restore; if you wipe the
 //     browser's data you don't want to also wipe the audit trail.
 
-import type { BackupMeta, BackupSnapshot } from './types';
+import type {
+  BackupMeta,
+  BackupSnapshot,
+  BackupSchedule,
+  DbBackupMeta,
+  DbRestoreResult
+} from './types';
 
 // Order matters for human-readable dump; the server is order-agnostic.
 export const BACKUP_LS_KEYS: readonly string[] = [
@@ -130,6 +136,93 @@ export const Backup = {
     return jsonFetch<void>(`/api/backups/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 };
+
+/**
+ * Server-side PostgreSQL logical backup/restore.
+ *
+ * The counterpart to `Backup` above: `Backup` snapshots the browser's
+ * localStorage overrides, `DbBackup` dumps the tables PostgreSQL owns
+ * (audit trail, system log, SSO allowlist, holidays, email templates and
+ * the leave/booking mirrors).
+ *
+ * `sso_config` — which holds the Entra client secret — is deliberately
+ * excluded by the server, so a restore never overwrites a deployment's
+ * identity-provider credentials.
+ */
+export const DbBackup = {
+  /** List the dumps currently on the server, newest first. */
+  list(): Promise<DbBackupMeta[]> {
+    return jsonFetch<DbBackupMeta[]>('/api/db-backups');
+  },
+
+  /** Take a fresh dump of every application table. */
+  create(): Promise<DbBackupMeta> {
+    return jsonFetch<DbBackupMeta>('/api/db-backups', { method: 'POST' });
+  },
+
+  /** Apply a dump over the live database. Destructive — overwrites the
+   *  current contents of every table the dump contains. */
+  restore(id: string): Promise<DbRestoreResult> {
+    return jsonFetch<DbRestoreResult>(`/api/db-backups/${encodeURIComponent(id)}/restore`, {
+      method: 'POST'
+    });
+  },
+
+  /** Delete a dump from the server. */
+  remove(id: string): Promise<void> {
+    return jsonFetch<void>(`/api/db-backups/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+};
+
+/**
+ * The server-owned backup schedule.
+ *
+ * Unlike the localStorage snapshot above — whose data only exists in this
+ * browser and therefore can only be captured by a person clicking "Run
+ * now" — the schedule lives on the API server and drives a job there, so
+ * the PostgreSQL dump really does run unattended at the configured hour.
+ */
+export const BackupScheduleApi = {
+  /** Read the current schedule, including the next planned run. */
+  get(): Promise<BackupSchedule> {
+    return jsonFetch<BackupSchedule>('/api/backup-config');
+  },
+
+  /** Save the schedule. The server validates it and returns the saved
+   *  schedule (with a freshly computed nextRunAt). */
+  save(schedule: {
+    enabled: boolean;
+    frequency: string;
+    hourOfDay: number;
+    dayOfWeek: number;
+    dayOfMonth: number;
+    customCron: string;
+    retentionCount: number;
+    timezone: string;
+  }): Promise<BackupSchedule> {
+    return jsonFetch<BackupSchedule>('/api/backup-config', {
+      method: 'PUT',
+      body: JSON.stringify(schedule)
+    });
+  }
+};
+
+/** Human-readable table name for the PostgreSQL dump list. */const TABLE_LABELS: Record<string, string> = {
+  audit_events: 'Audit events',
+  system_logs: 'System logs',
+  holidays: 'Holidays (added)',
+  holiday_seed_removed: 'Holidays (hidden)',
+  holiday_imports: 'Holiday imports',
+  sso_users: 'SSO allowlist',
+  email_templates: 'Email templates',
+  app_config: 'App config',
+  leave_records: 'Leave records',
+  booking_records: 'Booking records',
+  digest_runs: 'Digest run log'
+};
+export function labelForDbTable(table: string): string {
+  return TABLE_LABELS[table] || table.replace(/_/g, ' ');
+}
 
 // Human-readable key name for the Backup list rendering.
 const KEY_LABELS: Record<string, string> = {

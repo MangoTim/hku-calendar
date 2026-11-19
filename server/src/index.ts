@@ -7,8 +7,22 @@ import { dirname, resolve, join } from 'node:path';
 import { promises as fs } from 'node:fs';
 import express from 'express';
 import cors from 'cors';
-import { initDb, getPool } from './db.ts';
+import { initDb, getPool, databaseName } from './db.ts';
 import { listBackups, saveBackup, loadBackup, deleteBackup, pruneOldBackups } from './backups.ts';
+import {
+  listDbBackups,
+  loadDbBackup,
+  deleteDbBackup,
+  restoreDatabase
+} from './dbBackup.ts';
+import {
+  readSchedule,
+  writeSchedule,
+  validateSchedule,
+  runBackupNow,
+  type BackupSchedule,
+  type BackupFrequency
+} from './backupSchedule.ts';
 import {
   getMergedHolidays,
   listImports,
@@ -28,13 +42,15 @@ import {
   isAllowedTable
 } from './introspect.ts';
 import { initSso } from './sso.ts';
-import { getSsoConfig, saveSsoConfig, testSsoConnection } from './ssoConfig.ts';
+import { getSsoConfig, saveSsoConfig, testSsoConnection, migratePlaintextSecret } from './ssoConfig.ts';
 import { getConfigValue, setConfigValue } from './appConfig.ts';
+import { isValidTimezone, resolveDeploymentTimezone } from './timezone.ts';
 // Shared secret for sso_session and local_admin cookies. Lives in its own
 // module so the default literal is the same in both the signer (sso.ts)
 // and the verifier (index.ts) — otherwise an SSO-signed-in admin can
 // call /api/auth/session but not /api/sso/users.
 import { COOKIE_SECRET } from './cookieSecret.ts';
+import { cookieSecure } from './cookiePolicy.ts';
 import {
   listSsoUsers,
   findSsoUserByEmail,
@@ -45,6 +61,22 @@ import {
   SsoUserEmailTakenError
 } from './ssoUsers.ts';
 import type { SsoDbUser } from './ssoUsers.ts';
+import {
+  listAppUsers,
+  getAppUserById,
+  createAppUser,
+  updateAppUser,
+  deleteAppUser,
+  isSeedAppUser,
+  AppUsernameTakenError
+} from './appUsers.ts';
+import {
+  listTaskRecords,
+  getTaskRecord,
+  createTaskRecord,
+  updateTaskRecord,
+  deleteTaskRecord
+} from './taskRecords.ts';
 import type { HolidayFormat } from '../../src/lib/types.ts';
 import * as jose from 'jose';
 import { logAudit, logSystem } from './audit.ts';
@@ -61,7 +93,22 @@ const DIST_DIR = resolve(__dirname, '..', '..', 'dist');
 await initDb();
 const pool = getPool();
 
+// Re-seal any client secret that an older build stored as plaintext.
+// Idempotent — a no-op once the row is already encrypted.
+migratePlaintextSecret().then(
+  (migrated) => {
+    if (migrated) console.log('[sso] client secret re-sealed with AES-256-GCM');
+  },
+  (e) => console.error('[sso] client secret migration failed:', e?.message)
+);
+
 const app = express();
+// The application is expected to sit behind a TLS-terminating reverse
+// proxy (see SOW Section 5.1). Trusting the proxy makes req.secure reflect
+// X-Forwarded-Proto, which is what decides the `Secure` flag on the
+// session cookies — see server/src/cookiePolicy.ts. Without this, a cookie
+// issued behind an HTTPS proxy would be marked non-Secure.
+app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
@@ -70,10 +117,9 @@ initSso(app);
 
 // ----- SSO admin: config GET/PUT + test -----
 // /admin/sso is the UI; these are the endpoints it talks to. The secret is
-// stored plaintext server-side (rotatable via Azure Portal → Certificates
-// & secrets) and masked before being sent to the FE — the FE never holds
-// the plaintext secret.
-app.get('/api/sso/config', async (_req, res) => {
+// sealed with AES-256-GCM before it is written to the database and masked
+// before being sent to the FE — the FE never holds the plaintext secret.
+app.get('/api/sso/config', requireAdmin, async (_req, res) => {
   try {
     const c = await getSsoConfig();
     const masked = c.clientSecret
@@ -86,6 +132,7 @@ app.get('/api/sso/config', async (_req, res) => {
       authorityUrl: c.authorityUrl,
       clientId: c.clientId,
       clientSecretMasked: masked,
+      clientSecretStored: Boolean(c.clientSecret),
       lastTestedAt: c.lastTestedAt,
       lastTestResult: c.lastTestResult,
       lastTestSteps: c.lastTestSteps
@@ -95,7 +142,7 @@ app.get('/api/sso/config', async (_req, res) => {
   }
 });
 
-app.put('/api/sso/config', async (req, res) => {
+app.put('/api/sso/config', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const { mode, directoryMode, tenantId, authorityUrl, clientId, clientSecret } = b;
   if (!['LOCAL', 'MIXED', 'SSO'].includes(mode))          return res.status(400).json({ error: 'invalid mode (must be LOCAL | MIXED | SSO)' });
@@ -128,7 +175,7 @@ app.put('/api/sso/config', async (req, res) => {
   }
 });
 
-app.post('/api/sso/test', async (_req, res) => {
+app.post('/api/sso/test', requireAdmin, async (_req, res) => {
   try {
     const r = await testSsoConnection();
     await logSystem(r.ok ? 'INFO' : 'WARN', 'sso',
@@ -177,6 +224,51 @@ async function readLocalAdminToken(req: express.Request): Promise<string | null>
   return token ? decodeURIComponent(token) : null;
 }
 
+async function readLocalSessionToken(req: express.Request): Promise<string | null> {
+  const cookieHeader = req.headers.cookie || '';
+  const token = cookieHeader
+    .split(';')
+    .map(s => s.trim())
+    .find(s => s.startsWith('local_session='))
+    ?.slice('local_session='.length);
+  return token ? decodeURIComponent(token) : null;
+}
+
+/** Resolve the acting principal from whichever session cookie the request
+ *  carries. Returns null when the request has no recognised session.
+ *
+ *  Used by the audit write path so the actor recorded in the trail is
+ *  derived server-side from a signed cookie rather than asserted by the
+ *  browser. The browser still supplies the free-text `summary` — that is
+ *  a description, not an identity claim. */
+async function resolveActor(
+  req: express.Request
+): Promise<{ actorUsername: string; actorUserId: number | null } | null> {
+  const ssoToken = await readSsoSessionToken(req);
+  if (ssoToken) {
+    try {
+      const v = await jose.jwtVerify(ssoToken, COOKIE_SECRET, { algorithms: ['HS256'] });
+      const email = String((v.payload as any)?.email || '').toLowerCase();
+      if (email) {
+        const u = await findSsoUserByEmail(email);
+        if (u && u.enabled) return { actorUsername: u.email, actorUserId: u.id };
+      }
+    } catch { /* fall through to the local cookies */ }
+  }
+  const localTokens = [await readLocalSessionToken(req), await readLocalAdminToken(req)];
+  for (const token of localTokens) {
+    if (!token) continue;
+    try {
+      const v = await jose.jwtVerify(token, COOKIE_SECRET, { algorithms: ['HS256'] });
+      const userId = Number((v.payload as any)?.userId);
+      if (Number.isFinite(userId)) {
+        return { actorUsername: `local:${userId}`, actorUserId: userId };
+      }
+    } catch { /* try the next cookie */ }
+  }
+  return null;
+}
+
 /** "Is there any valid session cookie on this request?" — accepts either
  *  sso_session (SSO sign-in) or local_admin (LOCAL/DEMO sign-in via the
  *  /login picker). No role check. Used by endpoints that should be open to
@@ -199,11 +291,13 @@ async function requireSignedIn(req: express.Request, res: express.Response, next
       }
     } catch { /* fall through to local_admin */ }
   }
-  // Path 2: local_admin cookie (LOCAL/DEMO sign-in via /login picker).
-  const localToken = await readLocalAdminToken(req);
-  if (localToken) {
+  // Path 2: local cookies (LOCAL/DEMO sign-in via /login picker).
+  // `local_session` is minted for every signed-in local user; `local_admin`
+  // is minted only for ADMIN/AUDITOR and doubles as a signed-in signal.
+  for (const token of [await readLocalSessionToken(req), await readLocalAdminToken(req)]) {
+    if (!token) continue;
     try {
-      const v = await jose.jwtVerify(localToken, COOKIE_SECRET, { algorithms: ['HS256'] });
+      const v = await jose.jwtVerify(token, COOKIE_SECRET, { algorithms: ['HS256'] });
       const p = v.payload as any;
       const userId = Number(p?.userId);
       if (Number.isFinite(userId)) {
@@ -211,7 +305,7 @@ async function requireSignedIn(req: express.Request, res: express.Response, next
         (req as any).userSource = String(p?.source || '').toLowerCase() || 'local';
         return next();
       }
-    } catch { /* fall through */ }
+    } catch { /* try the next cookie */ }
   }
   return res.status(401).json({ error: 'sign-in required' });
 }
@@ -280,19 +374,118 @@ async function requireAdmin(req: express.Request, res: express.Response, next: e
   return res.status(401).json({ error: 'admin session required (sign in as an ADMIN role via /login or SSO)' });
 }
 
-/** Issue a `local_admin` cookie for a LOCAL/DEMO admin so they can reach
- *  the SSO-allowlist admin API without an SSO cookie. Token claims:
+/** Auditor gate: ADMIN or AUDITOR may read the audit trail and the system
+ *  log. Kept separate from requireAdmin because an AUDITOR is explicitly
+ *  NOT allowed to administer users, but IS expected to be able to review
+ *  the trail (acceptance criterion A4).
+ *
+ *  Same two paths as requireAdmin — an sso_session whose allowlist row
+ *  carries the role, or a local_admin cookie minted for a seeded
+ *  LOCAL/DEMO auditor. */
+async function requireAuditor(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const ssoToken = await readSsoSessionToken(req);
+  if (ssoToken) {
+    try {
+      const v = await jose.jwtVerify(ssoToken, COOKIE_SECRET, { algorithms: ['HS256'] });
+      const email = String((v.payload as any)?.email || '').toLowerCase();
+      if (email) {
+        const u = await findSsoUserByEmail(email);
+        if (u && u.enabled && (u.role === 'ADMIN' || u.role === 'AUDITOR')) {
+          (req as any).adminUserId = u.id;
+          (req as any).adminSource = 'sso';
+          (req as any).adminUsername = u.email;
+          (req as any).adminRole = u.role;
+          return next();
+        }
+      }
+    } catch { /* fall through to local_admin */ }
+  }
+  const localToken = await readLocalAdminToken(req);
+  if (localToken) {
+    try {
+      const v = await jose.jwtVerify(localToken, COOKIE_SECRET, { algorithms: ['HS256'] });
+      const p = v.payload as any;
+      const userId = Number(p?.userId);
+      const role = String(p?.role || '');
+      const source = String(p?.source || '');
+      if (Number.isFinite(userId) && (role === 'ADMIN' || role === 'AUDITOR') &&
+          (source === 'LOCAL' || source === 'DEMO') && p?.enabled !== false) {
+        (req as any).adminUserId = userId;
+        (req as any).adminSource = source.toLowerCase();
+        (req as any).adminUsername = `local:${userId}`;
+        (req as any).adminRole = role;
+        return next();
+      }
+    } catch { /* fall through */ }
+  }
+  const ip = clientIp(req);
+  await logAudit({
+    actorUsername: 'anonymous',
+    actorUserId: null,
+    actionType: 'ADMIN_AUTH_FAILURE',
+    resourceType: req.baseUrl + req.path,
+    summary: `${req.method} ${req.originalUrl} from ${ip} (no valid ADMIN/AUDITOR session)`,
+    ipAddress: ip,
+    success: false
+  });
+  return res.status(401).json({ error: 'ADMIN or AUDITOR session required' });
+}
+
+/** Issue a `local_session` cookie for ANY signed-in LOCAL/DEMO user.
+ *
+ *  The /login picker has no password, so this is a demonstration
+ *  affordance rather than an authentication control (see the note on
+ *  /api/sso/local-admin-session). It exists so the server can derive the
+ *  acting principal for the audit trail — and for requireSignedIn — for
+ *  ordinary users, not just admins.
+ *
+ *  Claims: userId, role, source, enabled. Signed with the same
+ *  COOKIE_SECRET as the other session cookies. */
+app.post('/api/sso/local-session', async (req, res) => {
+  const b = req.body ?? {};
+  const userId = Number(b.userId);
+  const role = String(b.role || 'USER');
+  const source = String(b.source || '');
+  const enabled = b.enabled !== false;
+  if (!Number.isFinite(userId)) return res.status(400).json({ error: 'valid userId required' });
+  if (source !== 'LOCAL' && source !== 'DEMO') return res.status(400).json({ error: 'source must be LOCAL or DEMO' });
+  if (!enabled)                 return res.status(403).json({ error: 'account is disabled' });
+
+  try {
+    const token = await new jose.SignJWT({ userId, role, source, enabled })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('12h')
+      .sign(COOKIE_SECRET);
+    const segs = [
+      `local_session=${encodeURIComponent(token)}`,
+      'Path=/',
+      `Max-Age=${Math.floor((12 * 60 * 60 * 1000) / 1000)}`,
+      'HttpOnly',
+      'SameSite=Lax'
+    ];
+    if (cookieSecure(req)) segs.push('Secure');
+    res.append('Set-Cookie', segs.join('; '));
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+/** Issue a `local_admin` cookie for a LOCAL/DEMO privileged user so they
+ *  can reach the admin API without an SSO cookie. Token claims:
  *    userId, role, source, enabled, iat, exp.
  *  Signed with the same COOKIE_SECRET as sso_session — verification is
  *  symmetric and constant-time.
  *
- *  The cookie is meaningless without a valid localStorage session on the
- *  client because *minting* it doesn't itself grant power; the request
- *  still passes through requireAdmin. We could harden this further by
- *  binding the cookie to the seed USERS list server-side, but for the
- *  demo scope the signed claim is enough — only admins are authorized
- *  to mint one (role must be ADMIN; the FE only calls this for ADMIN
- *  sessions). */
+ *  Roles: ADMIN (full admin API) and AUDITOR (audit trail + system log
+ *  only — see requireAuditor). The FE mints one for a LOCAL/DEMO session
+ *  whose role is one of those two.
+ *
+ *  NOTE: this is a demonstration affordance, not an authentication
+ *  control — the browser picks a seeded user and the server mints a
+ *  session for it, because the local sign-in path has no password. The
+ *  authoritative path for a customer deployment is Entra ID SSO. */
 app.post('/api/sso/local-admin-session', async (req, res) => {
   const b = req.body ?? {};
   const userId = Number(b.userId);
@@ -300,7 +493,9 @@ app.post('/api/sso/local-admin-session', async (req, res) => {
   const source = String(b.source || '');
   const enabled = b.enabled !== false;
   if (!Number.isFinite(userId)) return res.status(400).json({ error: 'valid userId required' });
-  if (role !== 'ADMIN')         return res.status(403).json({ error: 'ADMIN role required' });
+  if (role !== 'ADMIN' && role !== 'AUDITOR') {
+    return res.status(403).json({ error: 'ADMIN or AUDITOR role required' });
+  }
   if (source !== 'LOCAL' && source !== 'DEMO') return res.status(400).json({ error: 'source must be LOCAL or DEMO' });
   if (!enabled)                 return res.status(403).json({ error: 'account is disabled' });
 
@@ -315,9 +510,9 @@ app.post('/api/sso/local-admin-session', async (req, res) => {
       'Path=/',
       `Max-Age=${Math.floor((12 * 60 * 60 * 1000) / 1000)}`,
       'HttpOnly',
-      'Secure',
       'SameSite=Lax'
     ];
+    if (cookieSecure(req)) segs.push('Secure');
     res.append('Set-Cookie', segs.join('; '));
     await logAudit({
       actorUsername: `local:${userId}`,
@@ -335,6 +530,7 @@ app.post('/api/sso/local-admin-session', async (req, res) => {
 
 app.post('/api/sso/local-admin-logout', (req, res) => {
   res.append('Set-Cookie', 'local_admin=; Path=/; Max-Age=0');
+  res.append('Set-Cookie', 'local_session=; Path=/; Max-Age=0');
   logAudit({
     actorUsername: 'local',
     actorUserId: null,
@@ -567,11 +763,194 @@ app.put('/api/sso/users/me', async (req, res) => {
   }
 });
 
+// ----- LOCAL/DEMO account directory (app_users) -----
+//
+// The admin-managed accounts that are NOT Entra identities. They used to
+// exist only in one browser's localStorage, which is why an account
+// created on the admin's laptop never showed up on the /login picker of
+// a colleague's fresh browser. They live in the database now, so they
+// are shared.
+//
+// SSO accounts are a separate table (sso_users) with a separate endpoint
+// family — this one only carries the LOCAL/DEMO accounts the /login
+// picker signs in with.
+const isAppRole = (r: any): r is 'USER' | 'TASK_MANAGER' | 'ADMIN' | 'AUDITOR' =>
+  ['USER', 'TASK_MANAGER', 'ADMIN', 'AUDITOR'].includes(r);
+
+// Read-only directory of the LOCAL/DEMO accounts. Public (no auth) for
+// the same reason /api/sso/users/directory is: the /login picker has to
+// list the accounts BEFORE anybody is signed in, and a session cookie
+// does not exist yet at that point. The payload is the same set of names
+// the picker already shows (display name, username, team, title, role).
+app.get('/api/users', async (_req, res) => {
+  try {
+    const users = await listAppUsers();
+    res.json({ users });
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.post('/api/users', requireAdmin, async (req, res) => {
+  const b = req.body ?? {};
+  const displayName = String(b.displayName || '').trim();
+  const username = String(b.username || '').trim();
+  if (!displayName) return res.status(400).json({ error: 'displayName required' });
+  if (!isAppRole(b.role)) return res.status(400).json({ error: 'role must be USER | TASK_MANAGER | ADMIN | AUDITOR' });
+  const email = String(b.email || '').trim();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'valid email required' });
+  }
+  try {
+    const u = await createAppUser({
+      displayName,
+      username: username || undefined,
+      email: email || undefined,
+      role: b.role,
+      team: b.team || undefined,
+      title: b.title || undefined,
+      enabled: b.enabled === false ? false : true,
+      source: b.source === 'DEMO' ? 'DEMO' : 'LOCAL'
+    });
+    await logAudit({
+      actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
+      actorUserId: (req as any).adminUserId,
+      actionType: 'USER_CREATE',
+      resourceType: 'app_user',
+      resourceId: u.id,
+      summary: `created local user ${u.username} (role=${u.role}, team=${u.team}, enabled=${u.enabled})`,
+      ipAddress: clientIp(req)
+    });
+    res.status(201).json({ user: u });
+  } catch (e: any) {
+    if (e instanceof AppUsernameTakenError) return res.status(409).json({ error: e.message });
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.put('/api/users/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'invalid id' });
+  const b = req.body ?? {};
+  const patch: any = {};
+  if (b.displayName !== undefined) {
+    const v = String(b.displayName).trim();
+    if (!v) return res.status(400).json({ error: 'displayName cannot be empty' });
+    patch.displayName = v;
+  }
+  if (b.username !== undefined) {
+    const v = String(b.username).trim();
+    if (!v) return res.status(400).json({ error: 'username cannot be empty' });
+    patch.username = v;
+  }
+  if (b.email !== undefined) {
+    const v = String(b.email).trim();
+    if (v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return res.status(400).json({ error: 'valid email required' });
+    patch.email = v;
+  }
+  if (b.team !== undefined)  patch.team  = String(b.team).trim();
+  if (b.title !== undefined) patch.title = String(b.title).trim();
+  if (b.role !== undefined) {
+    if (!isAppRole(b.role)) return res.status(400).json({ error: 'role must be USER | TASK_MANAGER | ADMIN | AUDITOR' });
+    patch.role = b.role;
+  }
+  if (b.enabled !== undefined) patch.enabled = b.enabled === true;
+  if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'no fields to update' });
+  try {
+    const u = await updateAppUser(id, patch, (req as any).adminUserId);
+    if (!u) return res.status(404).json({ error: 'not found' });
+    await logAudit({
+      actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
+      actorUserId: (req as any).adminUserId,
+      actionType: 'USER_UPDATE',
+      resourceType: 'app_user',
+      resourceId: u.id,
+      summary: `updated local user ${u.username} (fields=${Object.keys(patch).join(',')})`,
+      ipAddress: clientIp(req)
+    });
+    res.json({ user: u });
+  } catch (e: any) {
+    if (e instanceof AppUsernameTakenError) return res.status(409).json({ error: e.message });
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.delete('/api/users/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'invalid id' });
+  try {
+    // A seed account is part of the shipped dataset, so it is disabled
+    // rather than deleted. The browser's Delete button offers the same
+    // distinction.
+    if (await isSeedAppUser(id)) {
+      const u = await updateAppUser(id, { enabled: false }, (req as any).adminUserId);
+      await logAudit({
+        actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
+        actorUserId: (req as any).adminUserId,
+        actionType: 'USER_DISABLE',
+        resourceType: 'app_user',
+        resourceId: id,
+        summary: `disabled seed account ${u?.username ?? id} (seed accounts are not deleted)`,
+        ipAddress: clientIp(req)
+      });
+      return res.json({ ok: true, disabled: true, user: u });
+    }
+    const before = await getAppUserById(id);
+    const ok = await deleteAppUser(id);
+    if (!ok) return res.status(404).json({ error: 'not found' });
+    await logAudit({
+      actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
+      actorUserId: (req as any).adminUserId,
+      actionType: 'USER_DELETE',
+      resourceType: 'app_user',
+      resourceId: id,
+      summary: `deleted local user ${before?.username ?? id} (role=${before?.role ?? 'unknown'})`,
+      ipAddress: clientIp(req)
+    });
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
 // ----- Health -----
-app.get('/health', (_req, res) => res.json({ status: 'ok', db: 'ok' }));
+// Two endpoints, deliberately separated:
+//   /health        — LIVENESS. "Is the process up?" Always 200 while the
+//                    server is running. It must NOT depend on PostgreSQL:
+//                    the container healthcheck polls it, and a DB outage
+//                    would otherwise turn into a restart loop in which the
+//                    app never gets a chance to reconnect.
+//   /health/ready  — READINESS. "Can the server actually serve a request?"
+//                    Runs a real `SELECT 1` against the configured
+//                    database and returns 503 when it cannot.
+//
+// The old /health reported `db: 'ok'` unconditionally, which meant an
+// unreachable database still looked healthy in the admin console and to
+// any external monitor.
+app.get('/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'hk-engg-intranet',
+    uptimeSeconds: Math.round(process.uptime())
+  });
+});
+
+app.get('/health/ready', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', db: 'ok', database: databaseName() });
+  } catch (e) {
+    res.status(503).json({
+      status: 'degraded',
+      db: 'error',
+      database: databaseName(),
+      error: (e as Error).message
+    });
+  }
+});
 
 // ----- Audit events -----
-app.get('/api/audit-events', async (_req, res) => {
+app.get('/api/audit-events', requireAuditor, async (_req, res) => {
   const r = await pool.query(
     `SELECT id, created_at, actor_username, actor_user_id, action_type,
             resource_type, resource_id, summary, ip_address, success
@@ -581,16 +960,34 @@ app.get('/api/audit-events', async (_req, res) => {
   res.json(r.rows.map(rowToAudit));
 });
 
-app.post('/api/audit-events', async (req, res) => {
+/** Browser-side audit write.
+ *
+ *  This is the only path by which localStorage-resident changes (rooms,
+ *  tasks, announcements) reach the server-side trail. It is deliberately
+ *  open — any signed-in user can trigger one — but two things are owned by
+ *  the server, not the request body:
+ *
+ *    - ip_address  comes from the socket / X-Forwarded-For, so a crafted
+ *      body cannot forge the source address.
+ *    - the actor is resolved from the signed session cookie when one is
+ *      present; the body's actorUsername is only a fallback for requests
+ *      that carry no session at all.
+ *
+ *  The free-text `summary` is still client-supplied — it is a description
+ *  of the change, not an identity claim. */
+app.post('/api/audit-events', requireSignedIn, async (req, res) => {
   const b = req.body ?? {};
+  const actor = await resolveActor(req);
   const r = await pool.query(
     `INSERT INTO audit_events (actor_username, actor_user_id, action_type, resource_type, resource_id, summary, ip_address, success)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      RETURNING id, created_at, actor_username, actor_user_id, action_type,
                resource_type, resource_id, summary, ip_address, success`,
-    [b.actorUsername ?? 'unknown', b.actorUserId ?? null, b.actionType ?? 'UNKNOWN',
+    [actor?.actorUsername ?? b.actorUsername ?? 'unknown',
+     actor?.actorUserId ?? b.actorUserId ?? null,
+     b.actionType ?? 'UNKNOWN',
      b.resourceType ?? '', b.resourceId ?? '', b.summary ?? '',
-     b.ipAddress ?? '', b.success !== false]
+     clientIp(req), b.success !== false]
   );
   res.status(201).json(rowToAudit(r.rows[0]));
 });
@@ -611,7 +1008,7 @@ function rowToAudit(r: any) {
 }
 
 // ----- System logs -----
-app.get('/api/system-logs', async (_req, res) => {
+app.get('/api/system-logs', requireAuditor, async (_req, res) => {
   const r = await pool.query(
     `SELECT id, created_at, level, category, message, detail, resolved
      FROM system_logs
@@ -620,7 +1017,7 @@ app.get('/api/system-logs', async (_req, res) => {
   res.json(r.rows.map(rowToLog));
 });
 
-app.post('/api/system-logs', async (req, res) => {
+app.post('/api/system-logs', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const r = await pool.query(
     `INSERT INTO system_logs (level, category, message, detail, resolved)
@@ -632,7 +1029,7 @@ app.post('/api/system-logs', async (req, res) => {
   res.status(201).json(rowToLog(r.rows[0]));
 });
 
-app.patch('/api/system-logs/:id', async (req, res) => {
+app.patch('/api/system-logs/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const b = req.body ?? {};
   const r = await pool.query(
@@ -669,7 +1066,7 @@ app.get('/api/holidays', async (_req, res) => {
   }
 });
 
-app.post('/api/holidays', async (req, res) => {
+app.post('/api/holidays', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const userId = Number.isFinite(b.userId) ? Number(b.userId) : null;
   try {
@@ -690,17 +1087,17 @@ app.post('/api/holidays', async (req, res) => {
   }
 });
 
-app.delete('/api/holidays/:date', async (req, res) => {
+app.delete('/api/holidays/:date', requireAdmin, async (req, res) => {
   const body = req.body ?? {};
   const userId = Number.isFinite(body.userId) ? Number(body.userId) : null;
   try {
-    const r = await removeHoliday(req.params.date, userId);
+    const r = await removeHoliday(String(req.params.date), userId);
     await logAudit({
       actorUsername: body.userId ? `user:${body.userId}` : 'unknown',
       actorUserId: userId,
       actionType: 'HOLIDAY_REMOVE',
       resourceType: 'holiday',
-      resourceId: req.params.date,
+      resourceId: String(req.params.date),
       summary: `removed holiday ${req.params.date} (source=${r.source})`,
       ipAddress: clientIp(req)
     });
@@ -710,7 +1107,7 @@ app.delete('/api/holidays/:date', async (req, res) => {
   }
 });
 
-app.post('/api/holidays/reset', async (req, res) => {
+app.post('/api/holidays/reset', requireAdmin, async (req, res) => {
   const body = req.body ?? {};
   const userId = Number.isFinite(body.userId) ? Number(body.userId) : null;
   try {
@@ -738,7 +1135,7 @@ app.get('/api/holiday-imports', async (_req, res) => {
   }
 });
 
-app.post('/api/holiday-imports', async (req, res) => {
+app.post('/api/holiday-imports', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const userId = Number.isFinite(b.userId) ? Number(b.userId) : null;
   const items = Array.isArray(b.items) ? b.items : [];
@@ -764,17 +1161,17 @@ app.post('/api/holiday-imports', async (req, res) => {
   }
 });
 
-app.delete('/api/holiday-imports/:importId', async (req, res) => {
+app.delete('/api/holiday-imports/:importId', requireAdmin, async (req, res) => {
   const body = req.body ?? {};
   const userId = Number.isFinite(body.userId) ? Number(body.userId) : null;
   try {
-    const n = await removeImport(req.params.importId);
+    const n = await removeImport(String(req.params.importId));
     await logAudit({
       actorUsername: body.userId ? `user:${body.userId}` : 'unknown',
       actorUserId: userId,
       actionType: 'HOLIDAY_IMPORT_REMOVE',
       resourceType: 'holiday_import',
-      resourceId: req.params.importId,
+      resourceId: String(req.params.importId),
       summary: `removed holiday import ${req.params.importId} (cleared ${n} row(s))`,
       ipAddress: clientIp(req)
     });
@@ -884,7 +1281,7 @@ app.post('/api/email/it-support', async (req, res) => {
 // "Can the SMTP path actually send right now?" — sends a tiny email to
 // an arbitrary address. Useful for /admin/email (next phase) and for
 // ops to confirm Postfix is up after a deploy.
-app.post('/api/email/test', async (req, res) => {
+app.post('/api/email/test', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const to = String(b.to || '').trim();
   if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return res.status(400).json({ error: 'valid "to" email required' });
@@ -1080,6 +1477,7 @@ app.get('/api/email/digest-config', requireAdmin, async (_req, res) => {
       enabled: enabled !== 'false',
       dailyHour: clamp(parseInt(String(dailyHour ?? '8'), 10), 0, 23, 8),
       weeklyHour: clamp(parseInt(String(weeklyHour ?? '8'), 10), 0, 23, 8),
+      timezone: await resolveDeploymentTimezone(),
       defaultRecipient: defaultRecipient || ''
     });
   } catch (e: any) {
@@ -1096,18 +1494,28 @@ app.put('/api/email/digest-config', requireAdmin, async (req, res) => {
   if (defaultRecipient && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(defaultRecipient)) {
     return res.status(400).json({ error: 'defaultRecipient must be a valid email or empty' });
   }
+  // The digest hours are LOCAL hours in this zone — an unknown zone name
+  // would silently fall back to the default and make the saved hours mean
+  // something different from what the admin typed.
+  const timezone = String(b.timezone ?? '').trim();
+  if (timezone && !isValidTimezone(timezone)) {
+    return res.status(400).json({ error: `unknown timezone "${timezone}" — use an IANA name such as Asia/Hong_Kong` });
+  }
   try {
     await setConfigValue('LEAVE_DIGEST_ENABLED', enabled, (req as any).adminUserId);
     await setConfigValue('LEAVE_DIGEST_HOUR', dailyHour, (req as any).adminUserId);
     await setConfigValue('WEEKLY_LEAVE_REPORT_HOUR', weeklyHour, (req as any).adminUserId);
     await setConfigValue('LEAVE_DIGEST_DEFAULT_RECIPIENT', defaultRecipient, (req as any).adminUserId);
+    if (timezone) {
+      await setConfigValue('LEAVE_DIGEST_TIMEZONE', timezone, (req as any).adminUserId);
+    }
     await logAudit({
       actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
       actorUserId: (req as any).adminUserId,
       actionType: 'EMAIL_DIGEST_CONFIG_UPDATE',
       resourceType: 'app_config',
       resourceId: 'LEAVE_DIGEST_*',
-      summary: `digest-config enabled=${enabled} dailyHour=${dailyHour} weeklyHour=${weeklyHour} defaultRecipient="${defaultRecipient}"`,
+      summary: `digest-config enabled=${enabled} dailyHour=${dailyHour} weeklyHour=${weeklyHour} timezone="${timezone || 'unchanged'}" defaultRecipient="${defaultRecipient}"`,
       ipAddress: clientIp(req)
     });
     res.json({ ok: true });
@@ -1177,11 +1585,12 @@ app.post('/api/email/run-weekly', requireAdmin, async (req, res) => {
 
 // ----- Leave mirror (FE → DB) -----
 // Best-effort: the FE writes to LS first, then POSTs here so the
-// scheduler has fresh data for the digest. No auth — the FE is already
-// inside a session. Returns 200 with { ok: true } even on the no-op
-// path so the FE doesn't have to care about the mirror drift; the
-// server logs drift warnings to system_logs separately.
-app.post('/api/leave', async (req, res) => {
+// scheduler has fresh data for the digest. Requires a signed-in session
+// (sso_session, local_session or local_admin) so an unauthenticated caller
+// cannot write rows into the customer's database. The FE treats a failure
+// here as non-fatal — the browser-side record is already saved and the
+// server logs the mirror drift to system_logs separately.
+app.post('/api/leave', requireSignedIn, async (req, res) => {
   const b = req.body ?? {};
   const user_source = String(b.user_source || '');
   const user_id = Number(b.user_id);
@@ -1199,16 +1608,30 @@ app.post('/api/leave', async (req, res) => {
   }
   const status = String(b.status || 'APPROVED');
   try {
-    await getPool().query(
-      `INSERT INTO leave_records (user_source, user_id, type, start_date, end_date, note, status, team, display_name, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+    // Audit: read the prior row BEFORE the upsert so a create is not
+    // logged as an update. (The upsert used to run first, which made
+    // LEAVE_CREATE unreachable.)
+    const prior = await getPool().query(
+      `SELECT end_date::text, note, status FROM leave_records
+        WHERE user_source = $1 AND user_id = $2 AND start_date = $3 AND type = $4`,
+      [user_source, user_id, start, type]
+    ).catch(() => ({ rowCount: 0, rows: [] as any[] }));
+    const existed = (prior.rowCount ?? 0) > 0;
+
+    // The id comes from leave_records_id_seq (starts at 1000) so every
+    // browser addresses the same leave record by the same number. On a
+    // conflict the existing id is kept — the natural key is the identity.
+    const ins = await getPool().query(
+      `INSERT INTO leave_records (id, user_source, user_id, type, start_date, end_date, note, status, team, display_name, updated_at)
+       VALUES (nextval('leave_records_id_seq'::regclass), $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
        ON CONFLICT (user_source, user_id, start_date, type)
        DO UPDATE SET end_date = EXCLUDED.end_date,
                      note     = EXCLUDED.note,
                      status   = EXCLUDED.status,
                      team     = EXCLUDED.team,
                      display_name = EXCLUDED.display_name,
-                     updated_at = NOW()`,
+                     updated_at = NOW()
+       RETURNING id`,
       [
         user_source, user_id, type, start, end,
         String(b.note || ''),
@@ -1217,7 +1640,18 @@ app.post('/api/leave', async (req, res) => {
         String(b.display_name || '')
       ]
     );
-    res.json({ ok: true });
+    const leaveId = Number(ins.rows[0]?.id);
+    await logAudit({
+      actorUsername: String(b.display_name || b.team || `user:${user_id}`),
+      actorUserId: user_id,
+      actionType: existed ? 'LEAVE_UPDATE' : 'LEAVE_CREATE',
+      resourceType: 'leave',
+      resourceId: `${user_source}:${user_id}:${start}:${type}`,
+      summary: `${existed ? 'updated' : 'created'} leave ${type} ${start}→${end} for ${user_source}:${user_id}` +
+        (existed ? ` (was end=${prior.rows[0].end_date}, status=${prior.rows[0].status})` : ''),
+      ipAddress: clientIp(req)
+    });
+    res.json({ ok: true, id: leaveId });
   } catch (e: any) {
     logSystem('WARN', 'mirror', `leave mirror insert failed for user_id=${user_id}`,
       (e as Error).message).catch(() => {});
@@ -1227,7 +1661,7 @@ app.post('/api/leave', async (req, res) => {
 
 // Cancel a leave record. Uses the same composite key as POST so the FE
 // doesn't have to remember a separate server id.
-app.delete('/api/leave', async (req, res) => {
+app.delete('/api/leave', requireSignedIn, async (req, res) => {
   const b = req.body ?? {};
   const user_source = String(b.user_source || '');
   const user_id = Number(b.user_id);
@@ -1237,24 +1671,52 @@ app.delete('/api/leave', async (req, res) => {
     return res.status(400).json({ error: 'user_source, user_id, start_date, type required' });
   }
   try {
-    await getPool().query(
-      `UPDATE leave_records SET status = 'CANCELLED', updated_at = NOW()
-        WHERE user_source = $1 AND user_id = $2 AND start_date = $3 AND type = $4`,
-      [user_source, user_id, start, type]
-    );
+    // `purge` removes the row outright. It is used when an edit moved
+    // the leave to a different start date: the old natural key would
+    // otherwise leave a second, stale row behind. A plain cancel keeps
+    // the row (status → CANCELLED) for the audit trail.
+    if (b.purge === true) {
+      await getPool().query(
+        `DELETE FROM leave_records
+          WHERE user_source = $1 AND user_id = $2 AND start_date = $3 AND type = $4`,
+        [user_source, user_id, start, type]
+      );
+    } else {
+      await getPool().query(
+        `UPDATE leave_records SET status = 'CANCELLED', updated_at = NOW()
+          WHERE user_source = $1 AND user_id = $2 AND start_date = $3 AND type = $4`,
+        [user_source, user_id, start, type]
+      );
+    }
+    await logAudit({
+      actorUsername: `user:${user_id}`,
+      actorUserId: user_id,
+      actionType: 'LEAVE_CANCEL',
+      resourceType: 'leave',
+      resourceId: `${user_source}:${user_id}:${start}:${type}`,
+      summary: `${b.purge === true ? 'removed' : 'cancelled'} leave ${type} from ${start} for ${user_source}:${user_id}`,
+      ipAddress: clientIp(req)
+    });
     res.json({ ok: true });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: (e as Error).message });
   }
 });
 
+// Read the leave records back. `?include=all` also returns the
+// CANCELLED rows — the browser needs them so a cancelled leave still
+// shows as "cancelled" after a cache clear instead of silently coming
+// back as approved. The default (approved only) is kept for the older
+// static client.
 app.get('/api/leave', async (req, res) => {
   try {
+    const includeAll = String(req.query.include || '') === 'all';
     const r = await getPool().query(
-      `SELECT user_source, user_id, type, start_date::text, end_date::text,
-              note, status, team, display_name
+      `SELECT id, user_source, user_id, type, start_date::text, end_date::text,
+              note, status, team, display_name, source,
+              created_at::text, updated_at::text
          FROM leave_records
-         WHERE status = 'APPROVED'
+         ${includeAll ? '' : "WHERE status = 'APPROVED'"}
          ORDER BY start_date ASC`
     );
     res.json({ records: r.rows });
@@ -1264,89 +1726,315 @@ app.get('/api/leave', async (req, res) => {
 });
 
 // ----- Booking mirror -----
-app.post('/api/bookings', async (req, res) => {
+//
+// `intent` tells the server who owns the ref:
+//   'create' — a brand new booking. The SERVER hands out the ref from
+//              booking_ref_seq, so two people filing at the same moment
+//              can no longer pick the same number and overwrite each
+//              other (the browser used to count up from the fixtures).
+//   'upsert' — an edit of a booking that already has a ref, or the
+//              "rescue" push of a row the server has never seen. The
+//              client's ref is kept, but the row is only updated when it
+//              belongs to the same person, so a stray push can never
+//              clobber somebody else's booking.
+app.post('/api/bookings', requireSignedIn, async (req, res) => {
   const b = req.body ?? {};
+  const intent = String(b.intent || 'upsert') === 'create' ? 'create' : 'upsert';
   const ref = String(b.ref || '').trim();
-  if (!ref) return res.status(400).json({ error: 'ref required' });
+  if (intent === 'upsert' && !ref) return res.status(400).json({ error: 'ref required' });
   const booked_by_source = String(b.booked_by_source || '');
   if (!['LOCAL','DEMO','SSO'].includes(booked_by_source)) {
     return res.status(400).json({ error: 'booked_by_source must be LOCAL|DEMO|SSO' });
   }
   const date = String(b.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
-  try {
-    await getPool().query(
-      `INSERT INTO booking_records
-         (ref, room_id, room_name, booked_by_id, booked_by_source,
+  const cols = `room_id, room_name, booked_by_id, booked_by_source,
           booked_by_name, booked_by_email, booked_by_team,
           date, start_time, end_time, purpose, status, support_requests,
-          it_support, team, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW())
-       ON CONFLICT (ref) DO UPDATE
-         SET room_id      = EXCLUDED.room_id,
-             room_name    = EXCLUDED.room_name,
-             date         = EXCLUDED.date,
-             start_time   = EXCLUDED.start_time,
-             end_time     = EXCLUDED.end_time,
-             purpose      = EXCLUDED.purpose,
-             status       = EXCLUDED.status,
-             support_requests = EXCLUDED.support_requests,
-             it_support   = EXCLUDED.it_support,
-             team         = EXCLUDED.team,
-             updated_at   = NOW()`,
-      [
-        ref,
-        Number(b.room_id || 0),
-        String(b.room_name || ''),
-        Number(b.booked_by_id || 0),
-        booked_by_source,
-        String(b.booked_by_name || ''),
-        String(b.booked_by_email || ''),
-        String(b.booked_by_team || ''),
-        date,
-        String(b.start_time || ''),
-        String(b.end_time || ''),
-        String(b.purpose || ''),
-        ['CONFIRMED','CANCELLED'].includes(String(b.status || '')) ? String(b.status) : 'CONFIRMED',
-        String(b.support_requests || ''),
-        Boolean(b.it_support),
-        String(b.team || '')
-      ]
-    );
-    res.json({ ok: true });
+          it_support, team, cups_of_tea, warm_water, cool_water, ipads,
+          updated_at`;
+  const vals = [
+    Number(b.room_id || 0),
+    String(b.room_name || ''),
+    Number(b.booked_by_id || 0),
+    booked_by_source,
+    String(b.booked_by_name || ''),
+    String(b.booked_by_email || ''),
+    String(b.booked_by_team || ''),
+    date,
+    String(b.start_time || ''),
+    String(b.end_time || ''),
+    String(b.purpose || ''),
+    ['CONFIRMED','CANCELLED'].includes(String(b.status || '')) ? String(b.status) : 'CONFIRMED',
+    String(b.support_requests || ''),
+    Boolean(b.it_support),
+    String(b.team || ''),
+    clamp(b.cups_of_tea, 0, 50, 0),
+    clamp(b.warm_water, 0, 50, 0),
+    clamp(b.cool_water, 0, 50, 0),
+    clamp(b.ipads, 0, 20, 0)
+  ];
+  // $1..$19 for the columns above; `updated_at` is always NOW().
+  const placeholders = (offset: number) => vals.map((_, i) => `$${i + 1 + offset}`).join(',');
+  try {
+    // Audit: read the prior row BEFORE the write so a create is logged as
+    // a create. (Reading it afterwards always found the row we had just
+    // written, so every new booking was logged as an update.)
+    const prior = intent === 'create'
+      ? { rowCount: 0, rows: [] as any[] }
+      : await getPool().query(
+          `SELECT date::text, start_time, end_time, status FROM booking_records WHERE ref = $1`,
+          [ref]
+        ).catch(() => ({ rowCount: 0, rows: [] as any[] }));
+    const existed = (prior.rowCount ?? 0) > 0;
+    let effectiveRef = ref;
+    if (intent === 'create') {
+      // The server owns the ref of a new booking.
+      const ins = await getPool().query(
+        `INSERT INTO booking_records (ref, ${cols})
+         VALUES ('RB-' || lpad(nextval('booking_ref_seq')::text, 4, '0'), ${placeholders(0)}, NOW())
+         RETURNING ref`,
+        vals
+      );
+      effectiveRef = String(ins.rows[0]?.ref || ref);
+    } else {
+      await getPool().query(
+        `INSERT INTO booking_records (ref, ${cols})
+         VALUES ($1, ${placeholders(1)}, NOW())
+         ON CONFLICT (ref) DO UPDATE
+           SET room_id      = EXCLUDED.room_id,
+               room_name    = EXCLUDED.room_name,
+               date         = EXCLUDED.date,
+               start_time   = EXCLUDED.start_time,
+               end_time     = EXCLUDED.end_time,
+               purpose      = EXCLUDED.purpose,
+               status       = EXCLUDED.status,
+               support_requests = EXCLUDED.support_requests,
+               it_support   = EXCLUDED.it_support,
+               team         = EXCLUDED.team,
+               cups_of_tea  = EXCLUDED.cups_of_tea,
+               warm_water   = EXCLUDED.warm_water,
+               cool_water   = EXCLUDED.cool_water,
+               ipads        = EXCLUDED.ipads,
+               updated_at   = NOW()
+         WHERE booking_records.booked_by_source = EXCLUDED.booked_by_source
+           AND booking_records.booked_by_id    = EXCLUDED.booked_by_id`,
+        [ref, ...vals]
+      );
+    }
+    const nowStatus = ['CONFIRMED','CANCELLED'].includes(String(b.status || '')) ? String(b.status) : 'CONFIRMED';
+    await logAudit({
+      actorUsername: String(b.booked_by_name || b.booked_by_email || `user:${b.booked_by_id}`),
+      actorUserId: Number.isFinite(Number(b.booked_by_id)) ? Number(b.booked_by_id) : null,
+      actionType: nowStatus === 'CANCELLED' ? 'BOOKING_CANCEL' : (existed ? 'BOOKING_UPDATE' : 'BOOKING_CREATE'),
+      resourceType: 'booking',
+      resourceId: effectiveRef,
+      summary: `${nowStatus === 'CANCELLED' ? 'cancelled' : (existed ? 'updated' : 'created')} booking ${effectiveRef} — ` +
+        `${date} ${b.start_time}-${b.end_time} ${b.room_name || ''}` +
+        (existed ? ` (was ${prior.rows[0].date} ${prior.rows[0].start_time}-${prior.rows[0].end_time})` : ''),
+      ipAddress: clientIp(req)
+    });
+    res.json({ ok: true, ref: effectiveRef });
   } catch (e: any) {
-    logSystem('WARN', 'mirror', `booking mirror upsert failed for ref=${ref}`,
+    logSystem('WARN', 'mirror', `booking mirror upsert failed for ref=${ref || '(new)'}`,
       (e as Error).message).catch(() => {});
     res.status(500).json({ ok: false, error: (e as Error).message });
   }
 });
 
-app.delete('/api/bookings/:ref', async (req, res) => {
+app.delete('/api/bookings/:ref', requireSignedIn, async (req, res) => {
   const ref = String(req.params.ref || '');
   if (!ref) return res.status(400).json({ error: 'ref required' });
+  // `purge` removes the row outright — used by the end-to-end scripts so a
+  // re-run does not leave a trail of probe bookings behind. A plain
+  // cancel keeps the row (status → CANCELLED) for the audit trail.
+  const purge = String(req.query.purge || '') === 'true' || req.body?.purge === true;
   try {
-    await getPool().query(
-      `UPDATE booking_records SET status = 'CANCELLED', updated_at = NOW() WHERE ref = $1`,
+    const prior = await getPool().query(
+      `SELECT date::text, start_time, end_time, room_name, booked_by_name FROM booking_records WHERE ref = $1`,
       [ref]
-    );
+    ).catch(() => ({ rowCount: 0, rows: [] as any[] }));
+    if (purge) {
+      await getPool().query(`DELETE FROM booking_records WHERE ref = $1`, [ref]);
+    } else {
+      await getPool().query(
+        `UPDATE booking_records SET status = 'CANCELLED', updated_at = NOW() WHERE ref = $1`,
+        [ref]
+      );
+    }
+    await logAudit({
+      actorUsername: prior.rows[0]?.booked_by_name || `booking:${ref}`,
+      actorUserId: null,
+      actionType: 'BOOKING_CANCEL',
+      resourceType: 'booking',
+      resourceId: ref,
+      summary: prior.rowCount
+        ? `${purge ? 'removed' : 'cancelled'} booking ${ref} — ${prior.rows[0].date} ${prior.rows[0].start_time}-${prior.rows[0].end_time} ${prior.rows[0].room_name || ''}`
+        : `${purge ? 'removed' : 'cancelled'} booking ${ref} (record not found)`,
+      ipAddress: clientIp(req)
+    });
     res.json({ ok: true });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: (e as Error).message });
   }
 });
 
-app.get('/api/bookings', async (_req, res) => {
+// Read the bookings back. `?include=all` also returns the CANCELLED rows
+// so a cancelled booking still shows as cancelled after the browser's
+// cache is cleared. Default (confirmed only) is kept for the older
+// static client.
+app.get('/api/bookings', async (req, res) => {
   try {
+    const includeAll = String(req.query.include || '') === 'all';
     const r = await getPool().query(
       `SELECT ref, room_id, room_name, booked_by_id, booked_by_source,
               booked_by_name, booked_by_email, booked_by_team,
-              date::text, start_time, end_time, status, support_requests,
-              it_support, team
+              date::text, start_time, end_time, purpose, status, support_requests,
+              it_support, team, cups_of_tea, warm_water, cool_water, ipads,
+              created_at::text, updated_at::text
          FROM booking_records
-         WHERE status = 'CONFIRMED'
+         ${includeAll ? '' : "WHERE status = 'CONFIRMED'"}
          ORDER BY date ASC, start_time ASC`
     );
     res.json({ records: r.rows });
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+// ----- Task records (FE → DB) -----
+//
+// Same contract as the leave / booking mirrors: the browser keeps a
+// localStorage cache, the database holds the durable copy, and the id is
+// assigned by the server so every browser addresses the same task by the
+// same number. The read is public (like GET /api/leave and
+// GET /api/bookings) so a fresh browser can hydrate its task list before
+// anybody signs in.
+const isTaskStatus = (s: any): s is 'OPEN' | 'IN_PROGRESS' | 'DONE' =>
+  ['OPEN', 'IN_PROGRESS', 'DONE'].includes(s);
+const isTaskPriority = (p: any): p is 'HIGH' | 'NORMAL' | 'LOW' =>
+  ['HIGH', 'NORMAL', 'LOW'].includes(p);
+
+app.get('/api/tasks', async (_req, res) => {
+  try {
+    res.json({ records: await listTaskRecords() });
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.post('/api/tasks', requireSignedIn, async (req, res) => {
+  const b = req.body ?? {};
+  const title = String(b.title || '').trim();
+  if (!title) return res.status(400).json({ error: 'title required' });
+  const dueDate = String(b.dueDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) return res.status(400).json({ error: 'dueDate must be YYYY-MM-DD' });
+  const assigneeId = Number(b.assigneeId);
+  const assignedById = Number(b.assignedById);
+  if (!Number.isFinite(assigneeId) || assigneeId <= 0) return res.status(400).json({ error: 'assigneeId required' });
+  if (!Number.isFinite(assignedById) || assignedById <= 0) return res.status(400).json({ error: 'assignedById required' });
+  const status = b.status === undefined ? 'OPEN' : b.status;
+  if (!isTaskStatus(status)) return res.status(400).json({ error: 'status must be OPEN | IN_PROGRESS | DONE' });
+  const priority = b.priority === undefined ? 'NORMAL' : b.priority;
+  if (!isTaskPriority(priority)) return res.status(400).json({ error: 'priority must be HIGH | NORMAL | LOW' });
+  const progress = clamp(Number(b.progressPercent ?? 0), 0, 100, 0);
+  try {
+    const t = await createTaskRecord({
+      title,
+      description: String(b.description || ''),
+      status,
+      priority,
+      dueDate,
+      assignedById,
+      assigneeId,
+      progressPercent: progress,
+      completionNote: String(b.completionNote || ''),
+      completedAt: b.completedAt ?? null
+    });
+    await logAudit({
+      actorUsername: String((req as any).display_name || `user:${assignedById}`),
+      actorUserId: assignedById,
+      actionType: 'TASK_CREATE',
+      resourceType: 'task',
+      resourceId: t.id,
+      summary: `created task "${t.title}" (status=${t.status}, assignee=${t.assigneeId})`,
+      ipAddress: clientIp(req)
+    });
+    res.status(201).json({ ok: true, id: t.id, task: t });
+  } catch (e: any) {
+    logSystem('WARN', 'mirror', `task insert failed for assignee=${assigneeId}`,
+      (e as Error).message).catch(() => {});
+    res.status(500).json({ ok: false, error: (e as Error).message });
+  }
+});
+
+app.put('/api/tasks/:id', requireSignedIn, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'invalid id' });
+  const b = req.body ?? {};
+  const patch: any = {};
+  if (b.title !== undefined) {
+    const v = String(b.title).trim();
+    if (!v) return res.status(400).json({ error: 'title cannot be empty' });
+    patch.title = v;
+  }
+  if (b.description !== undefined)    patch.description    = String(b.description);
+  if (b.status !== undefined) {
+    if (!isTaskStatus(b.status)) return res.status(400).json({ error: 'status must be OPEN | IN_PROGRESS | DONE' });
+    patch.status = b.status;
+  }
+  if (b.priority !== undefined) {
+    if (!isTaskPriority(b.priority)) return res.status(400).json({ error: 'priority must be HIGH | NORMAL | LOW' });
+    patch.priority = b.priority;
+  }
+  if (b.dueDate !== undefined) {
+    const v = String(b.dueDate).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return res.status(400).json({ error: 'dueDate must be YYYY-MM-DD' });
+    patch.dueDate = v;
+  }
+  if (b.assignedById !== undefined) patch.assignedById = Number(b.assignedById);
+  if (b.assigneeId !== undefined)   patch.assigneeId   = Number(b.assigneeId);
+  if (b.progressPercent !== undefined) patch.progressPercent = clamp(Number(b.progressPercent), 0, 100, 0);
+  if (b.completionNote !== undefined) patch.completionNote = String(b.completionNote);
+  if (b.completedAt !== undefined)    patch.completedAt   = b.completedAt ?? null;
+  if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'no fields to update' });
+  try {
+    const before = await getTaskRecord(id);
+    const t = await updateTaskRecord(id, patch);
+    if (!t) return res.status(404).json({ error: 'not found' });
+    await logAudit({
+      actorUsername: `user:${t.assignedById}`,
+      actorUserId: t.assignedById,
+      actionType: 'TASK_UPDATE',
+      resourceType: 'task',
+      resourceId: t.id,
+      summary: `updated task "${t.title}" (fields=${Object.keys(patch).join(',') || 'none'}` +
+        (before ? `, was status=${before.status}, progress=${before.progressPercent}%` : '') + ')',
+      ipAddress: clientIp(req)
+    });
+    res.json({ ok: true, id: t.id, task: t });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: (e as Error).message });
+  }
+});
+
+app.delete('/api/tasks/:id', requireSignedIn, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'invalid id' });
+  try {
+    const before = await getTaskRecord(id);
+    const ok = await deleteTaskRecord(id);
+    if (!ok) return res.status(404).json({ error: 'not found' });
+    await logAudit({
+      actorUsername: `user:${before?.assignedById ?? 'unknown'}`,
+      actorUserId: before?.assignedById ?? null,
+      actionType: 'TASK_DELETE',
+      resourceType: 'task',
+      resourceId: id,
+      summary: `deleted task "${before?.title ?? id}"`,
+      ipAddress: clientIp(req)
+    });
+    res.json({ ok: true });
   } catch (e: any) {
     res.status(500).json({ error: (e as Error).message });
   }
@@ -1371,7 +2059,7 @@ function parseNow(body: any): Date {
 // server-side user table. SQL-injection safety comes from the allow-list
 // cache: every /api/db/tables/:table/* request must hit a name that was
 // returned by the most recent /api/db/overview.
-app.get('/api/db/overview', async (_req, res) => {
+app.get('/api/db/overview', requireAdmin, async (_req, res) => {
   try {
     await refreshAllowList();
     const [tables, fkEdges] = await Promise.all([
@@ -1384,8 +2072,8 @@ app.get('/api/db/overview', async (_req, res) => {
   }
 });
 
-app.get('/api/db/tables/:table/sample', async (req, res) => {
-  const table = req.params.table;
+app.get('/api/db/tables/:table/sample', requireAdmin, async (req, res) => {
+  const table = String(req.params.table);
   if (!isAllowedTable(table)) {
     return res.status(400).json({ error: `unknown table: ${table}` });
   }
@@ -1399,8 +2087,8 @@ app.get('/api/db/tables/:table/sample', async (req, res) => {
   }
 });
 
-app.get('/api/db/tables/:table/count', async (req, res) => {
-  const table = req.params.table;
+app.get('/api/db/tables/:table/count', requireAdmin, async (req, res) => {
+  const table = String(req.params.table);
   if (!isAllowedTable(table)) {
     return res.status(400).json({ error: `unknown table: ${table}` });
   }
@@ -1421,7 +2109,7 @@ app.get('/api/db/tables/:table/count', async (req, res) => {
 // PG connect errors include host/port but never the password string (auth
 // errors read "password authentication failed for user X" — no leak).
 const SERVER_STARTED_AT = new Date().toISOString();
-app.get('/api/db/connection', async (_req, res) => {
+app.get('/api/db/connection', requireAdmin, async (_req, res) => {
   const host = process.env.DB_HOST || '192.168.147.103';
   const port = Number(process.env.DB_PORT || 5432);
   const databaseName = process.env.DB_NAME || 'engg_intranet';
@@ -1446,7 +2134,68 @@ app.get('/api/db/connection', async (_req, res) => {
 });
 
 // ----- Backups -----
-app.get('/api/backups', async (_req, res) => {
+// The localStorage snapshot below is captured by the browser and pushed
+// here. The SCHEDULE below is different: it is owned by the server and
+// drives the PostgreSQL dump job in server/src/scheduler.ts, so it can
+// run unattended with no browser open.
+app.get('/api/backup-config', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await readSchedule());
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.put('/api/backup-config', requireAdmin, async (req, res) => {
+  const b = req.body ?? {};
+  const candidate = {
+    enabled: b.enabled !== false,
+    frequency: String(b.frequency ?? 'DAILY').toUpperCase(),
+    hourOfDay: Number(b.hourOfDay),
+    dayOfWeek: Number(b.dayOfWeek),
+    dayOfMonth: Number(b.dayOfMonth ?? 1),
+    customCron: String(b.customCron ?? '').trim(),
+    retentionCount: Number(b.retentionCount)
+  };
+  const problems = validateSchedule(candidate);
+  if (problems.length > 0) {
+    return res.status(400).json({ error: problems.join('; ') });
+  }
+  const timezone = String(b.timezone ?? '').trim();
+  if (timezone && !isValidTimezone(timezone)) {
+    return res.status(400).json({
+      error: `unknown timezone "${timezone}" — use an IANA name such as Asia/Hong_Kong`
+    });
+  }
+  try {
+    const schedule: BackupSchedule = {
+      ...candidate,
+      frequency: candidate.frequency as BackupFrequency,
+      timezone: timezone || (await resolveDeploymentTimezone()),
+      lastRunAt: null,
+      lastRunResult: null,
+      nextRunAt: null
+    };
+    await writeSchedule(schedule, (req as any).adminUserId ?? null);
+    await logAudit({
+      actorUsername: String((req as any).adminUsername || `admin:${(req as any).adminUserId}`),
+      actorUserId: (req as any).adminUserId ?? null,
+      actionType: 'BACKUP_SCHEDULE_UPDATE',
+      resourceType: 'app_config',
+      resourceId: 'BACKUP_SCHEDULE_*',
+      summary:
+        `backup schedule: enabled=${schedule.enabled} frequency=${schedule.frequency} ` +
+        `hour=${schedule.hourOfDay} dow=${schedule.dayOfWeek} dom=${schedule.dayOfMonth} ` +
+        `cron="${schedule.customCron}" retention=${schedule.retentionCount} timezone="${schedule.timezone}"`,
+      ipAddress: clientIp(req)
+    });
+    res.json(await readSchedule());
+  } catch (e: any) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.get('/api/backups', requireAdmin, async (_req, res) => {
   try {
     const list = await listBackups();
     res.json(list);
@@ -1455,7 +2204,7 @@ app.get('/api/backups', async (_req, res) => {
   }
 });
 
-app.post('/api/backups', async (req, res) => {
+app.post('/api/backups', requireAdmin, async (req, res) => {
   const b = req.body ?? {};
   const label = typeof b.label === 'string' && b.label.trim() ? b.label : '';
   const keys = b.keys && typeof b.keys === 'object' ? b.keys : null;
@@ -1471,9 +2220,9 @@ app.post('/api/backups', async (req, res) => {
   }
 });
 
-app.get('/api/backups/:id', async (req, res) => {
+app.get('/api/backups/:id', requireAdmin, async (req, res) => {
   try {
-    const snap = await loadBackup(req.params.id);
+    const snap = await loadBackup(String(req.params.id));
     res.json(snap);
   } catch (e: any) {
     if (e?.code === 'ENOENT') return res.status(404).json({ error: 'not found' });
@@ -1481,10 +2230,99 @@ app.get('/api/backups/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/backups/:id', async (req, res) => {
+app.delete('/api/backups/:id', requireAdmin, async (req, res) => {
   try {
-    const ok = await deleteBackup(req.params.id);
+    const ok = await deleteBackup(String(req.params.id));
     if (!ok) return res.status(404).json({ error: 'not found' });
+    res.status(204).end();
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+// ----- Server-side PostgreSQL backup / restore -----
+// Distinct from /api/backups above, which snapshots the FE's localStorage
+// override keys. These endpoints dump and restore the PostgreSQL tables the
+// server owns. The two are complementary: a full handover needs both.
+
+app.get('/api/db-backups', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await listDbBackups());
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.post('/api/db-backups', requireAdmin, async (req, res) => {
+  try {
+    // Same code path as the scheduled job, so the retention count and
+    // the "last run" bookkeeping are identical either way.
+    const schedule = await readSchedule();
+    const r = await runBackupNow(schedule.retentionCount, {
+      username: String((req as any).adminUsername || 'admin'),
+      userId: (req as any).adminUserId ?? null,
+      ipAddress: clientIp(req)
+    });
+    if (!r.ok) return res.status(500).json({ error: r.error });
+    res.status(201).json({
+      id: r.id,
+      createdAt: r.createdAt,
+      sizeBytes: r.sizeBytes,
+      counts: r.counts ?? {}
+    });
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.get('/api/db-backups/:id', requireAdmin, async (req, res) => {
+  try {
+    const dump = await loadDbBackup(String(req.params.id));
+    res.json(dump);
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return res.status(404).json({ error: 'not found' });
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.post('/api/db-backups/:id/restore', requireAdmin, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const dump = await loadDbBackup(id);
+    const result = await restoreDatabase(dump);
+    await logAudit({
+      actorUsername: 'admin',
+      actorUserId: null,
+      actionType: 'DB_BACKUP_RESTORE',
+      resourceType: 'db_backup',
+      resourceId: id,
+      summary: `Restored ${result.totalRows} rows from ${id} into ${databaseName()} (sso_config untouched)`,
+      ipAddress: clientIp(req)
+    });
+    await logSystem('WARN', 'database',
+      `PostgreSQL restore applied from ${id}`,
+      `${result.totalRows} rows across ${Object.keys(result.restored).length} tables`);
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return res.status(404).json({ error: 'not found' });
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+app.delete('/api/db-backups/:id', requireAdmin, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const ok = await deleteDbBackup(id);
+    if (!ok) return res.status(404).json({ error: 'not found' });
+    await logAudit({
+      actorUsername: 'admin',
+      actorUserId: null,
+      actionType: 'DB_BACKUP_DELETE',
+      resourceType: 'db_backup',
+      resourceId: id,
+      summary: `Deleted PostgreSQL logical dump ${id}`,
+      ipAddress: clientIp(req)
+    });
     res.status(204).end();
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
@@ -1495,12 +2333,25 @@ app.delete('/api/backups/:id', async (req, res) => {
 const distExists = await fs.stat(DIST_DIR).then(s => s.isDirectory()).catch(() => false);
 if (distExists) {
   // 1) Serve real files in dist/ (assets, favicon, etc.)
-  app.use(express.static(DIST_DIR, { maxAge: '1h' }));
+  //    The hashed assets are content-addressed, so they may be cached.
+  //    index.html may NOT: it is the SPA shell that points at those hashed
+  //    filenames, so a cached shell keeps a browser on the PREVIOUS bundle
+  //    after a deploy (it keeps seeing the old login page, the old feature
+  //    set, the old account list). It must always be revalidated.
+  app.use(express.static(DIST_DIR, {
+    maxAge: '1h',
+    setHeaders(res, filePath) {
+      if (filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+    }
+  }));
   // 2) Catch-all for any other GET — serves the React app so client-side
   //    routes (/bookings, /leave/3, /tasks/5/edit, etc.) work after refresh.
   //    path-to-regexp v8 (Express 5) requires a named param for wildcards.
   app.get('{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api/') || req.path === '/health') return next();
+    if (req.path.startsWith('/api/') || req.path.startsWith('/health')) return next();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.sendFile(join(DIST_DIR, 'index.html'));
   });
   console.log(`[api] serving React bundle from ${DIST_DIR}`);

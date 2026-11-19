@@ -18,6 +18,91 @@ bun run dev
 
 Open <http://localhost:8091/login> in a browser. Hard-refresh after the API stops/starts so `/admin` reflects the new ONLINE/OFFLINE state.
 
+## CI/CD pipeline — UAT → manual approval → PROD
+
+`Jenkinsfile` builds the image **once**, scans it, deploys it to UAT, and then
+**stops and waits for a human**. The same tag and the same digest that passed
+the UAT check is what goes to production — the approval decides *whether those
+exact bytes* ship, never *which* bytes ship.
+
+```
+Checkout → Resolve Version → Code Scan → Build Image → Push to Registry
+  → Image Scan → Deploy & Verify → DEPLOY UAT → SMOKE TEST UAT
+  → [ MANUAL APPROVAL ] → DEPLOY PROD → VERIFY PROD
+```
+
+| Stage | What it does | Gate |
+|---|---|---|
+| `Code Scan (secrets + dependencies)` | `trivy fs --scanners secret` on the source tree + `bun audit --audit-level=high` — **before** the build, so a hardcoded secret is caught before it is baked into a layer | **yes** |
+| `Build Image` | Podman build of the builder image and the runtime image | |
+| `Push to Registry` | Pushes to the registry on `.105` and records the digest | |
+| `Image Scan` | Aqua registry scan + Trivy on the OS packages and the libraries | **yes** |
+| `Deploy & Verify` | Boots the image once on the CI host (port 8094) to prove it starts | |
+| `Deploy UAT (Database & Application)` | Ansible deploys to `.104:8097`, database `engg_intranet_uat` | |
+| `Manual Approval` | A Jenkins `input` step — the build waits here | **yes** |
+| `Deploy PROD (Database & Application)` | Ansible deploys to `.105:8093`, database `engg_intranet` | |
+
+### The hosts — it is not one machine
+
+| Host | What of the intranet runs there | Deploy user |
+|---|---|---|
+| `192.168.147.103` | **the data tier** — PostgreSQL 14, holding BOTH databases (one role per environment) | — |
+| `192.168.147.104` | **UAT** — the intranet container | `uat` |
+| `192.168.147.105` | **PROD** — the live site, plus Jenkins, the image registry and Aqua | `rhai` |
+
+Jenkins on `.105` builds the image, pushes it to the registry on `.105`, and
+Ansible pushes it **over the network** to `.104` for UAT and back to `.105` for
+PROD. The PostgreSQL server stays on `.103` for both environments — each
+reaches it with its own role (`engg_uat` / `engg_prod`), so UAT cannot open the
+PROD database even though both live on the same instance.
+
+CI shares the `.105` box with PROD until it gets a host of its own, and the
+other demo's DR site joins `.103` (the standby replica goes there).
+
+| | UAT | PROD |
+|---|---|---|
+| URL | <http://192.168.147.104:8097/> | <http://192.168.147.105:8093/> (also `http://intranet.mango.demo/`) |
+| Database | `engg_intranet_uat` | `engg_intranet` |
+| DB role | `engg_uat` | `engg_prod` |
+| Container | `hku-intranet-uat` | `hku-intranet` |
+| systemd unit | `hku-intranet-uat.service` | `hku-intranet.service` |
+
+Check which environment you are talking to:
+
+```bash
+curl -s http://192.168.147.104:8097/health/ready     # -> "database":"engg_intranet_uat"
+curl -s http://192.168.147.105:8093/health/ready     # -> "database":"engg_intranet"
+```
+
+### The approval gate
+
+`input` is **core Jenkins** — no plugin needed. The message shows the image
+tag, the digest and the UAT URL, so the approver can check UAT first. Reject
+(or let the 30-minute timeout expire) and the build fails at that stage —
+PROD is not touched and the old container keeps running.
+
+### The secrets never travel through Jenkins
+
+The environment file (database password, Entra client secret, SSO cookie
+secret) lives on each host with mode 0600. Jenkins only chooses the image, the
+port and the database name. The UAT environment file is **derived** from the
+one on the UAT host — with `PORT` and `DB_NAME` rewritten. Its database role
+and password are UAT's own, so UAT never holds a credential that can open the
+PROD database.
+
+### One repo, one branch
+
+UAT and PROD run the same code. The difference between them is configuration
+(host, port, env file, database), not branches. Branches are for feature work
+merged into `main`; the environment gate is the `input` step, not the branch.
+
+> The repo is still the public GitHub one. When the private GitLab repo
+> exists, change `GITLAB_REPO_URL` in the `environment` block of the
+> `Jenkinsfile` and add the credential id to the git step.
+
+See `ansible/README.md` for the one-time host setup and how to run the
+playbook by hand.
+
 ## Demo users
 
 All seeded in `src/lib/data.ts` (`USERS`). Login is a one-click picker — no password required:

@@ -9,6 +9,7 @@ import { Bookings } from '../lib/bookings';
 import { Rooms } from '../lib/rooms';
 import { escapeHtml, todayISO } from '../lib/app';
 import { EmailApi, type EmailConfig } from '../lib/api/email';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 export function BookingNew() {
   return <BookingForm mode="new" />;
@@ -33,6 +34,7 @@ interface FormState {
 }
 
 function BookingForm({ mode }: { mode: 'new' | 'edit' }) {
+  useRecordsRev();
   const { user } = useAuth();
   const { holidayName, loading: holidaysLoading } = useHoliday();
   const nav = useNavigate();
@@ -95,7 +97,7 @@ function BookingForm({ mode }: { mode: 'new' | 'edit' }) {
   }, [preselectedRoom, preselectedDate]);
 
   // Fetch the resolved IT team email so the checkbox hint can show
-  // the real address ("Notifies tim.wong@systex.com.hk") and so the
+  // the real address ("Notifies it-support@engg.hku.hk") and so the
   // submit handler has the SMTP host ready if it needs to log a
   // failure. Best-effort — if /api/email/config is unreachable the
   // form still works, the hint just falls back to "IT Admin".
@@ -124,7 +126,9 @@ function BookingForm({ mode }: { mode: 'new' | 'edit' }) {
       return;
     }
     if (mode === 'new') {
-      const created = Bookings.create({ ...form, bookedById: user!.id });
+      // Awaited: the server owns the ref of a new booking, so the record
+      // we navigate to is the one the database holds.
+      const created = await Bookings.create({ ...form, bookedById: user!.id });
       // If the form ticked IT support, fire the email right after the
       // local save. We AWAIT it (Postfix on 127.0.0.1 is local so this
       // is fast) and pass the result to the detail page via query

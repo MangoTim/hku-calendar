@@ -2,7 +2,41 @@
 # HKU ENGG Intranet demo — single combined port (api + React bundle).
 # Build with oven/bun:1.3 (matches local dev), runtime on oven/bun:1.3-alpine.
 # Listens on $PORT (default 8093), serves /api/* + /health + static dist/.
-# DB stays on 192.168.147.103 — env vars below.
+#
+# ---------------------------------------------------------------------------
+# Environment variables
+# ---------------------------------------------------------------------------
+# REQUIRED — the container refuses to start without them:
+#   DB_HOST                 PostgreSQL host for THIS deployment.
+#                           No default is baked in on purpose: the image used
+#                           to carry the provider's development host, so a
+#                           customer who forgot to override it got a silent
+#                           connection timeout instead of a clear error.
+#   DB_USER                 The dedicated application role (e.g. intranet_app).
+#   SSO_COOKIE_SECRET       >= 32 random bytes. Signs the session cookies AND
+#                           derives the AES-256-GCM key that seals the Entra
+#                           client secret at rest. Generate with:
+#                             openssl rand -base64 48
+#                           Rotating it invalidates existing sessions AND
+#                           makes the stored Entra client secret unreadable
+#                           (it must be re-entered on /admin/sso).
+#
+# OPTIONAL — defaults shown:
+#   HOST=0.0.0.0            Listen address.
+#   PORT=8093               Listen port (the combined api + SPA port).
+#   DB_PORT=5432            PostgreSQL port.
+#   DB_NAME=engg_intranet   Database name.
+#   DB_PASSWORD             Set it unless pg_hba trusts the connection.
+#   APP_TIMEZONE            IANA zone for the leave digests, e.g.
+#                           Asia/Hong_Kong. Default Asia/Hong_Kong. The admin
+#                           UI can override this at runtime (Admin → Email).
+#   DB_CONNECT_TIMEOUT_MS   Per-connection timeout. Default 5000.
+#   DB_RECONNECT_INTERVAL_MS
+#                           Retry cadence while the database is down.
+#                           Default 5000.
+#   BACKUP_DIR              Where DB dumps are written. Default
+#                           /app/backups (the volume below).
+# ---------------------------------------------------------------------------
 
 ARG BUN_VERSION=1.3
 
@@ -39,10 +73,10 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8093 \
-    DB_HOST=192.168.147.103 \
     DB_PORT=5432 \
-    DB_USER=postgres \
-    DB_NAME=engg_intranet
+    DB_NAME=engg_intranet \
+    APP_TIMEZONE=Asia/Hong_Kong \
+    BACKUP_DIR=/app/backups
 
 # Bundle artifacts
 COPY --from=builder /app/dist ./dist
@@ -74,6 +108,11 @@ VOLUME ["/app/backups"]
 
 EXPOSE 8093
 
+# Liveness only. /health answers as long as the process is up, even when the
+# database is unreachable — the app then runs in degraded mode and reconnects
+# on its own. Probing /health/ready here would turn a database outage into a
+# container restart loop, which is the wrong remedy. Use /health/ready from
+# the orchestrator's readiness probe instead.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD bun -e 'fetch("http://127.0.0.1:"+(process.env.PORT||8093)+"/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
 

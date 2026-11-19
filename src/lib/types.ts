@@ -75,6 +75,11 @@ export interface Leave {
   endDate: string;
   note: string;
   status?: LeaveStatus;
+  /** 'SEED' = a demo fixture the server wrote into the database,
+   *  'USER' = a record somebody filed in the app. The browser drops its
+   *  own copy of a fixture once the database holds it, so the two do
+   *  not show up as duplicates. */
+  source?: 'SEED' | 'USER';
   createdAt?: string;
 }
 
@@ -185,6 +190,26 @@ export interface BackupConfig {
   lastBackupResult: string;
 }
 
+/**
+ * The server-owned backup schedule. It drives the PostgreSQL dump job on
+ * the API server, so it is stored server-side (app_config) rather than in
+ * the browser — a schedule that lives in localStorage cannot fire while
+ * nobody is looking at the page.
+ */
+export interface BackupSchedule {
+  enabled: boolean;
+  frequency: 'HOURLY' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+  hourOfDay: number;
+  dayOfWeek: number;
+  dayOfMonth: number;
+  customCron: string;
+  retentionCount: number;
+  timezone: string;
+  lastRunAt: string | null;
+  lastRunResult: string | null;
+  nextRunAt: string | null;
+}
+
 export interface TaskSettings {
   taskDeadlineAlertDays: number;
 }
@@ -230,4 +255,22 @@ export interface BackupMeta {
   label: string;
   sizeBytes: number;
   counts: Record<string, number>;
+}
+
+// ---- Server-side PostgreSQL backup ----
+// A logical dump of the tables the API server owns (audit trail, system log,
+// SSO allowlist, holidays, email templates, leave/booking mirrors). It is
+// the database-side counterpart to the localStorage snapshot above — a
+// complete handover needs both.
+export interface DbBackupMeta {
+  id: string;
+  createdAt: string;
+  sizeBytes: number;
+  counts: Record<string, number>;
+}
+
+export interface DbRestoreResult {
+  ok: boolean;
+  restored: Record<string, number>;
+  totalRows: number;
 }

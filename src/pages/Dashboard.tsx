@@ -13,10 +13,12 @@ import { Announcements } from '../lib/announcements';
 import { Notifications } from '../lib/notifications';
 import { fmt, escapeHtml, todayISO, addDaysISO } from '../lib/app';
 import { DashboardCalendar } from '../components/DashboardCalendar';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 const roomById = (id: number) => Rooms.byId(id) || null;
 
 export function Dashboard() {
+  useRecordsRev();
   const { session, user, ROLE } = useAuth();
   const { findById } = useUsers();
   const { holidayName } = useHoliday();

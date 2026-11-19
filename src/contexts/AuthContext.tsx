@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useState, useCallback, useMemo, u
 import type { ReactNode } from 'react';
 import { Session, ROLE } from '../lib/app';
 import type { Session as SessionType, User, Role } from '../lib/types';
-import { UserAdmin, getProfileOverride } from '../lib/userAdmin';
+import { UserAdmin, getProfileOverride, USERS_CHANGED_EVENT } from '../lib/userAdmin';
 import { SsoUsers } from '../lib/api/ssoUsers';
 
 interface AuthCtx {
@@ -77,11 +77,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
-  /** Mint / clear the `local_admin` cookie that mirrors a LOCAL/DEMO admin
-   *  session onto the API server, so /api/sso/users (admin CRUD) works
-   *  without an SSO cookie. SSO-signed-in users already have sso_session,
-   *  so the SSO path in requireAdmin handles them — we only need to mint
-   *  this for /login picker sign-ins. */
+  // The user records changed (a create, an edit, a push-up to the
+  // server). Re-read the session: when the signed-in account is one that
+  // just moved to a server-assigned id, the session has to follow it or
+  // the page would keep looking up the old id.
+  useEffect(() => {
+    const onUsersChanged = () => setSession(Session.get());
+    window.addEventListener(USERS_CHANGED_EVENT, onUsersChanged);
+    return () => window.removeEventListener(USERS_CHANGED_EVENT, onUsersChanged);
+  }, []);
+
+  /** Mint / clear the server-side session cookies that mirror a LOCAL/DEMO
+   *  sign-in onto the API server.
+   *
+   *  Two cookies:
+   *    - `local_session` — minted for EVERY signed-in local user, so the
+   *      server can derive the acting principal for the audit trail and
+   *      for requireSignedIn.
+   *    - `local_admin`  — minted only for ADMIN/AUDITOR, so the admin API
+   *      works without an SSO cookie. Both ADMIN and AUDITOR get one: an
+   *      AUDITOR may read the audit trail and the system log
+   *      (requireAuditor) but not administer users (requireAdmin). The role
+   *      travels in the cookie claim and each gate checks it.
+   *
+   *  SSO-signed-in users already have sso_session, so the SSO path in
+   *  requireAdmin / requireAuditor handles them — we only mint these for
+   *  /login picker sign-ins. */
   const lastCookieUserIdRef = useRef<number | null>(null);
   useEffect(() => {
     const mintOrClear = async () => {
@@ -94,12 +115,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
       const localUser = UserAdmin.byId(session.userId);
-      const wantAdminCookie =
-        localUser &&
-        (localUser.source === 'LOCAL' || localUser.source === 'DEMO') &&
-        localUser.role === 'ADMIN' &&
-        localUser.enabled !== false;
-      if (!wantAdminCookie) {
+      const isLocal = localUser && (localUser.source === 'LOCAL' || localUser.source === 'DEMO');
+      if (!isLocal || localUser.enabled === false) {
         if (lastCookieUserIdRef.current !== null) {
           lastCookieUserIdRef.current = null;
           fetch('/api/sso/local-admin-logout', { method: 'POST' }).catch(() => { /* no-op */ });
@@ -109,18 +126,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Skip the round-trip if the cookie is already on this user.
       if (lastCookieUserIdRef.current === localUser.id) return;
       lastCookieUserIdRef.current = localUser.id;
+      const claims = {
+        userId: localUser.id,
+        role: localUser.role,
+        source: localUser.source,
+        enabled: localUser.enabled
+      };
       try {
-        await fetch('/api/sso/local-admin-session', {
+        await fetch('/api/sso/local-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: localUser.id,
-            role: localUser.role,
-            source: localUser.source,
-            enabled: localUser.enabled !== false
-          })
+          body: JSON.stringify(claims)
         });
-      } catch { /* network down — admin gate will 401 next request */ }
+      } catch { /* network down — the admin gate will 401 next request */ }
+      if (localUser.role === 'ADMIN' || localUser.role === 'AUDITOR') {
+        try {
+          await fetch('/api/sso/local-admin-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(claims)
+          });
+        } catch { /* network down — the admin gate will 401 next request */ }
+      }
     };
     mintOrClear();
   }, [session]);

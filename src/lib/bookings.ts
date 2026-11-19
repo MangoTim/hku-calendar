@@ -1,9 +1,14 @@
 // Bookings module — port of static /assets/js/bookings.js
 // FCFS · conflict · holiday · quantities · ICS · calendar grid helpers
+//
+// Persistence: the database is the durable copy (see api/bookings.ts), the
+// browser's localStorage is a cache of it. `mergeServer()` folds the rows
+// read back from the database into that cache; every write goes to both.
 import type { Booking } from './types';
 import { BOOKINGS, ROOMS, USERS } from './data';
 import { todayISO, isPast, localISO } from './app';
-import { BookingMirror } from './api/bookings';
+import { BookingMirror, refToId } from './api/bookings';
+import { notifyRecordsChanged } from './recordsEvent';
 
 const LS_KEY = 'engg_user_bookings';
 
@@ -16,13 +21,15 @@ function persistUserBookings(list: Booking[]): void {
   try { localStorage.setItem(LS_KEY, JSON.stringify(list)); } catch { /* ignore */ }
 }
 
-// Last-wins dedup by id (so user updates persist and stale duplicates coalesce)
+// Last-wins dedup by ref (the booking's identity — RB-0021). The id is
+// the number in the ref, so keying by ref also keeps legacy rows and
+// rows that came back from the database in one bucket.
 function mergeWithUser(seedArr: Booking[], userArr: Booking[]): Booking[] {
-  const byId = new Map<number, Booking>();
-  for (const item of userArr) byId.set(item.id, item);
-  const userDedupe = Array.from(byId.values());
-  const userIdSet = new Set(userDedupe.map(x => x.id));
-  const seedOnly = seedArr.filter(x => !userIdSet.has(x.id));
+  const byRef = new Map<string, Booking>();
+  for (const item of userArr) byRef.set(item.ref, item);
+  const userDedupe = Array.from(byRef.values());
+  const userRefs = new Set(userDedupe.map(x => x.ref));
+  const seedOnly = seedArr.filter(x => !userRefs.has(x.ref));
   return [...seedOnly, ...userDedupe];
 }
 
@@ -42,23 +49,68 @@ export const Bookings = {
     return 'RB-' + String(max + 1).padStart(4, '0');
   },
   nextId(): number {
-    const max = this.all().reduce((acc, b) => Math.max(acc, b.id || 0), 0);
-    return max + 1;
+    // The numeric part of the ref IS the id (RB-0021 → 21). Deriving it
+    // from nextRef() keeps the two in lockstep even after rows come back
+    // from the database carrying ids this browser never allocated.
+    const n = parseInt(this.nextRef().split('-')[1] || '', 10);
+    return Number.isFinite(n) ? n : 1;
   },
-  create(b: Omit<Booking, 'id' | 'ref' | 'status' | 'createdAt'>): Booking {
-    const list = loadUserBookings();
-    const id = this.nextId();
-    const ref = this.nextRef();
-    const full: Booking = {
+  /** Fold the rows read back from the database into the browser cache.
+   *  The server copy wins for a ref it knows about; a row the server has
+   *  never seen (its write never made it up) is pushed back up, so a
+   *  failed request does not lose the record. */
+  async mergeServer(rows: Booking[]): Promise<void> {
+    const byRef = new Map<string, Booking>();
+    for (const b of loadUserBookings()) byRef.set(b.ref, b);
+    const serverRefs = new Set<string>();
+    for (const row of rows) {
+      serverRefs.add(row.ref);
+      byRef.set(row.ref, row);
+    }
+    // A row the server has never seen is pushed up as a NEW booking, so
+    // the server allocates its ref — a client-side ref can then never
+    // collide with a ref the server hands out. The local copy is
+    // re-keyed to the ref the server gave it.
+    for (const [ref, b] of Array.from(byRef.entries())) {
+      if (serverRefs.has(ref)) continue;
+      const serverRef = await BookingMirror.create(b);
+      if (!serverRef || serverRef === ref) continue;
+      byRef.delete(ref);
+      byRef.set(serverRef, { ...b, ref: serverRef, id: refToId(serverRef) });
+    }
+    persistUserBookings(Array.from(byRef.values()));
+    notifyRecordsChanged();
+  },
+  /** Write a booking into the browser cache and announce the change. */
+  writeThrough(b: Booking): void {
+    const userList = mergeWithUser([], loadUserBookings());
+    const i = userList.findIndex(x => x.ref === b.ref);
+    if (i >= 0) userList[i] = b;
+    else userList.push(b);
+    persistUserBookings(userList);
+    notifyRecordsChanged();
+  },
+  /** File a new booking. The SERVER owns the ref (booking_ref_seq), the
+   *  same way it owns the id of a leave and of a task — so two people
+   *  filing at the same moment can no longer pick the same number and
+   *  overwrite each other. The write is awaited, so the record handed
+   *  back is the one the database holds and closing the tab right after
+   *  the form cannot lose it. */
+  async create(b: Omit<Booking, 'id' | 'ref' | 'status' | 'createdAt'>): Promise<Booking> {
+    const provisional: Booking = {
       ...b,
-      id,
-      ref,
+      id: this.nextId(),
+      ref: this.nextRef(),
       status: 'CONFIRMED',
       createdAt: new Date().toISOString()
     };
-    list.push(full);
-    persistUserBookings(list);
-    void BookingMirror.upsert(full);
+    const serverRef = await BookingMirror.create(provisional);
+    // When the server could not be reached the provisional ref stays —
+    // mergeServer() pushes the row up (and re-keys it) on the next read.
+    const full: Booking = serverRef
+      ? { ...provisional, ref: serverRef, id: refToId(serverRef) }
+      : provisional;
+    this.writeThrough(full);
     return full;
   },
   update(id: number | string, patch: Partial<Booking>): Booking | null {
@@ -68,14 +120,7 @@ export const Bookings = {
     const target = all2[i];
     const updated: Booking = { ...target, ...patch };
     // Coalesce stale duplicates so this write targets the same entry byId() returned.
-    const userList = mergeWithUser([], loadUserBookings());
-    const ui = userList.findIndex(b => b.id === Number(id));
-    if (ui >= 0) {
-      userList[ui] = updated;
-    } else {
-      userList.push(updated);
-    }
-    persistUserBookings(userList);
+    this.writeThrough(updated);
     void BookingMirror.upsert(updated);
     return updated;
   },

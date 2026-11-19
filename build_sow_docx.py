@@ -2,8 +2,12 @@
 
 Re-runnable: overwrites SOW.docx in the same folder.
 Edit SOW.md, then re-run this script — never edit the .docx directly.
+
+    python build_sow_docx.py                      # SOW.md  -> SOW.docx  (v1.0)
+    python build_sow_docx.py SOW_v2.md SOW_v2.docx "…v2.0"
 """
 import re
+import sys
 from pathlib import Path
 
 from docx import Document
@@ -14,8 +18,22 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
 HERE = Path(__file__).parent
-SRC = HERE / "SOW.md"
-OUT = HERE / "SOW.docx"
+
+
+def _pick(arg, default):
+    """Resolve a CLI path: absolute, or relative to the CWD, or relative to
+    this script's folder."""
+    if not arg:
+        return default
+    p = Path(arg)
+    if p.is_absolute() or p.exists():
+        return p
+    return HERE / p
+
+
+SRC = _pick(sys.argv[1] if len(sys.argv) > 1 else None, HERE / "SOW.md")
+OUT = _pick(sys.argv[2] if len(sys.argv) > 2 else None, HERE / "SOW.docx")
+FOOTER = sys.argv[3] if len(sys.argv) > 3 else "SOW-POC-ENGG-INTRANET-001 v1.0"
 
 NAVY = RGBColor(0x0B, 0x1E, 0x3A)   # --bg-sidebar
 ACCENT = RGBColor(0xC8, 0x10, 0x2E)  # --color-accent
@@ -165,7 +183,7 @@ def main():
 
     doc = Document()
     style_document(doc)
-    add_footer(doc, "SOW-POC-ENGG-INTRANET-001 v1.0")
+    add_footer(doc, FOOTER)
 
     i = 0
     in_code = False

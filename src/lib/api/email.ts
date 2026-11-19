@@ -106,8 +106,10 @@ export const EmailApi = {
 
 export interface DigestConfig {
   enabled: boolean;
-  dailyHour: number;        // 0–23 (UTC)
-  weeklyHour: number;       // 0–23 (UTC)
+  dailyHour: number;        // 0–23, LOCAL time in `timezone`
+  weeklyHour: number;       // 0–23, LOCAL time in `timezone`
+  /** IANA timezone the digest hours are expressed in (e.g. Asia/Hong_Kong). */
+  timezone: string;
   defaultRecipient: string;
 }
 
@@ -115,6 +117,7 @@ export interface DigestConfigInput {
   enabled: boolean;
   dailyHour: number;
   weeklyHour: number;
+  timezone?: string;
   defaultRecipient?: string;
 }
 

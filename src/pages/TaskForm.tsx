@@ -37,6 +37,7 @@ function TaskForm({ mode }: { mode: 'new' | 'edit' }) {
   const [params] = useSearchParams();
   const pathParams = useParams<{ id: string }>();
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   // Role gate for new
   if (mode === 'new' && !ROLE.canAssignTasks()) {
@@ -107,7 +108,7 @@ function TaskForm({ mode }: { mode: 'new' | 'edit' }) {
       }
   );
 
-  const onSubmit = (e: React.FormEvent) => {
+  const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -131,21 +132,34 @@ function TaskForm({ mode }: { mode: 'new' | 'edit' }) {
       return;
     }
 
-    if (mode === 'new') {
-      // Create at 0% first, then advance via recordProgress so a 0→X history row is logged.
-      // (recordProgress early-returns when to === from.)
-      const t = Tasks.create({ ...input, progressPercent: 0 });
-      if (input.progressPercent > 0) {
-        Tasks.recordProgress(t.id, {
-          progressPercent: input.progressPercent,
-          updatedById: user!.id,
-          note: 'Initial progress on assignment'
-        });
+    setSaving(true);
+    try {
+      if (mode === 'new') {
+        // The server assigns the task id, so the task is the SAME task in
+        // the assignee's browser — await it before navigating.
+        const t = await Tasks.create({ ...input, progressPercent: 0 });
+        if (input.progressPercent > 0) {
+          // Create at 0% first, then advance via recordProgress so a 0→X history row is logged.
+          // (recordProgress early-returns when to === from.)
+          Tasks.recordProgress(t.id, {
+            progressPercent: input.progressPercent,
+            updatedById: user!.id,
+            note: 'Initial progress on assignment'
+          });
+        }
+        // Confirmation for the list the admin comes back to.
+        const assigneeName = users.find(u => u.id === input.assigneeId)?.displayName ?? 'the assignee';
+        try {
+          sessionStorage.setItem('taskListFlash', `Task "${t.title}" was assigned to ${assigneeName}.`);
+        } catch { /* private mode — the detail page still shows the banner */ }
+        nav(`/tasks/${t.id}?justCreated=1`, { replace: true });
+      } else {
+        Tasks.update(editingId!, input);
+        nav(`/tasks/${editingId}`, { replace: true });
       }
-      nav(`/tasks/${t.id}?justCreated=1`, { replace: true });
-    } else {
-      Tasks.update(editingId!, input);
-      nav(`/tasks/${editingId}`, { replace: true });
+    } catch {
+      setError('The task could not be saved. Please try again.');
+      setSaving(false);
     }
   };
 
@@ -285,8 +299,8 @@ function TaskForm({ mode }: { mode: 'new' | 'edit' }) {
 
         <div className="form__actions form__row--full" style={{ gridColumn: '1 / -1' }}>
           <Link className="btn" to={backHref}>Cancel</Link>
-          <button type="submit" className="btn btn--primary">
-            {mode === 'new' ? 'Assign task' : 'Save changes'}
+          <button type="submit" className="btn btn--primary" disabled={saving}>
+            {saving ? 'Saving…' : mode === 'new' ? 'Assign task' : 'Save changes'}
           </button>
         </div>
       </form>

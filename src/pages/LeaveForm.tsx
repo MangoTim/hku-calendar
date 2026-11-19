@@ -9,6 +9,7 @@ import { Leave } from '../lib/leave';
 import { useUsers } from '../contexts/UsersContext';
 import { escapeHtml } from '../lib/app';
 import type { LeaveType } from '../lib/types';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 export function LeaveNew() {
   return <LeaveForm mode="new" />;
@@ -27,6 +28,7 @@ interface FormState {
 }
 
 function LeaveForm({ mode }: { mode: 'new' | 'edit' }) {
+  useRecordsRev();
   const { user } = useAuth();
   const { users } = useUsers();
   const { holidayName } = useHoliday();
@@ -87,7 +89,7 @@ function LeaveForm({ mode }: { mode: 'new' | 'edit' }) {
     : 'Must be today or a future date.';
   const startMin = form.type === 'SICK' ? undefined : new Date().toISOString().slice(0,10);
 
-  const onSubmit = (e: React.FormEvent) => {
+  const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     const v = Leave.validate(form, editingId ?? undefined);
@@ -96,7 +98,9 @@ function LeaveForm({ mode }: { mode: 'new' | 'edit' }) {
       return;
     }
     if (mode === 'new') {
-      const created = Leave.create(form);
+      // The write goes to the database first: the id the server assigns
+      // is the one every browser uses for this record.
+      const created = await Leave.create(form);
       nav(`/leave/${created.id}?justCreated=1`, { replace: true });
     } else {
       Leave.update(editingId!, form);

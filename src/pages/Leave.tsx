@@ -11,6 +11,7 @@ import { localISO } from '../lib/app';
 import { Bookings } from '../lib/bookings';
 import { fmt, escapeHtml, todayISO } from '../lib/app';
 import type { Leave as LeaveRec } from '../lib/types';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 type View = 'day' | 'week' | 'month';
 type Scope = 'MINE' | 'TEAM' | 'ALL';
@@ -23,6 +24,7 @@ function getPrefView(): View | null {
 }
 
 export function LeavePage() {
+  useRecordsRev();
   const { user, ROLE } = useAuth();
   const { users } = useUsers();
   const [params, setParams] = useSearchParams();

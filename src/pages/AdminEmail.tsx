@@ -32,7 +32,8 @@ export function AdminEmail() {
   // --- schedule ---
   const [config, setConfig] = useState<DigestConfig | null>(null);
   const [draft, setDraft] = useState<DigestConfigInput>({
-    enabled: true, dailyHour: 8, weeklyHour: 8, defaultRecipient: ''
+    enabled: true, dailyHour: 8, weeklyHour: 8,
+    timezone: 'Asia/Hong_Kong', defaultRecipient: ''
   });
   const [savingConfig, setSavingConfig] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -71,6 +72,7 @@ export function AdminEmail() {
           enabled: c.enabled,
           dailyHour: c.dailyHour,
           weeklyHour: c.weeklyHour,
+          timezone: c.timezone || 'Asia/Hong_Kong',
           defaultRecipient: c.defaultRecipient || ''
         });
       })
@@ -150,7 +152,7 @@ export function AdminEmail() {
       return;
     }
     if (draft.dailyHour < 0 || draft.dailyHour > 23 || draft.weeklyHour < 0 || draft.weeklyHour > 23) {
-      setConfigError('Hours must be 0–23 (UTC).');
+      setConfigError('Hours must be 0–23.');
       return;
     }
     setSavingConfig(true);
@@ -161,12 +163,14 @@ export function AdminEmail() {
         enabled: draft.enabled,
         dailyHour: Math.floor(draft.dailyHour),
         weeklyHour: Math.floor(draft.weeklyHour),
+        timezone: (draft.timezone || '').trim() || undefined,
         defaultRecipient: recipient
       });
       setConfig({
         enabled: draft.enabled,
         dailyHour: draft.dailyHour,
         weeklyHour: draft.weeklyHour,
+        timezone: (draft.timezone || '').trim() || 'Asia/Hong_Kong',
         defaultRecipient: recipient
       });
       setConfigSuccess('Schedule saved. The next scheduler tick will use the new hour.');
@@ -248,6 +252,7 @@ export function AdminEmail() {
     draft.enabled !== config.enabled ||
     draft.dailyHour !== config.dailyHour ||
     draft.weeklyHour !== config.weeklyHour ||
+    (draft.timezone || '') !== (config.timezone || '') ||
     (draft.defaultRecipient || '').trim() !== (config.defaultRecipient || '').trim()
   );
 
@@ -306,7 +311,7 @@ export function AdminEmail() {
 
             <div className="form form--2col">
               <div className="form__row">
-                <label className="form__label" htmlFor="dailyHour">Daily digest hour (UTC)</label>
+                <label className="form__label" htmlFor="dailyHour">Daily digest hour (local)</label>
                 <input
                   id="dailyHour"
                   type="number"
@@ -318,11 +323,11 @@ export function AdminEmail() {
                   onChange={e => setDraft(d => ({ ...d, dailyHour: Math.max(0, Math.min(23, Number(e.target.value) || 0)) }))}
                 />
                 <span className="form__hint text-muted">
-                  Today's bookings + leave, per team. Default: 08:00 UTC.
+                  Today's bookings + leave, per team. Default: 08:00 {draft.timezone || 'Asia/Hong_Kong'} time.
                 </span>
               </div>
               <div className="form__row">
-                <label className="form__label" htmlFor="weeklyHour">Weekly digest hour (UTC, Monday)</label>
+                <label className="form__label" htmlFor="weeklyHour">Weekly digest hour (local, Monday)</label>
                 <input
                   id="weeklyHour"
                   type="number"
@@ -334,9 +339,29 @@ export function AdminEmail() {
                   onChange={e => setDraft(d => ({ ...d, weeklyHour: Math.max(0, Math.min(23, Number(e.target.value) || 0)) }))}
                 />
                 <span className="form__hint text-muted">
-                  Next 14 days across all teams. Default: 08:00 UTC on Monday.
+                  Next 14 days across all teams. Default: 08:00 {draft.timezone || 'Asia/Hong_Kong'} time on Monday.
                 </span>
               </div>
+            </div>
+
+            <div className="form__row">
+              <label className="form__label" htmlFor="digestTimezone">Timezone</label>
+              <input
+                id="digestTimezone"
+                type="text"
+                className="form__input"
+                value={draft.timezone || ''}
+                onChange={e => setDraft(d => ({ ...d, timezone: e.target.value }))}
+                placeholder="Asia/Hong_Kong"
+                maxLength={80}
+                autoComplete="off"
+              />
+              <span className="form__hint text-muted">
+                IANA timezone the hours above are expressed in — e.g.{' '}
+                <code>Asia/Hong_Kong</code>, <code>Asia/Singapore</code>, <code>Europe/London</code>.
+                The digest fires at that wall-clock time, and the run is filed under that calendar day.
+                Leave empty to fall back to <code>Asia/Hong_Kong</code>.
+              </span>
             </div>
 
             <div className="form__row">
@@ -365,6 +390,7 @@ export function AdminEmail() {
                   enabled: config.enabled,
                   dailyHour: config.dailyHour,
                   weeklyHour: config.weeklyHour,
+                  timezone: config.timezone || 'Asia/Hong_Kong',
                   defaultRecipient: config.defaultRecipient || ''
                 })}
                 disabled={savingConfig || !configDirty}

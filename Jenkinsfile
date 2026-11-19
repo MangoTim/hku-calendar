@@ -1,6 +1,7 @@
 // Jenkinsfile — HKU ENGG Intranet demo (React + Express on Bun)
 //
-// Build → push to local registry → Aqua image scan → code scan → deploy verify
+// Code scan → build → push to local registry → image scan → deploy verify
+// → deploy UAT (database & application) → MANUAL APPROVAL → deploy PROD
 //
 // Derived from the Aqua Security pipeline demo in MangoTim/aqua-test (branch
 // test-v1). Same registry, same scanner image, same credential ID.
@@ -30,11 +31,23 @@
 //
 //   4. Pipeline job configuration
 //        Definition:  Pipeline script from SCM
-//        SCM:         Git | https://github.com/MangoTim/hku-calendar.git
+//        SCM:         Git | <private GitLab server> / <group> / hku-calendar.git
 //        Branch:      */main
 //        Script Path: Jenkinsfile
 //        (The repo root IS products/Demo_hku/webpage-react/ — Containerfile and
 //         package.json sit next to this file.)
+//        TODO: the repository still lives on GitHub. The URL the Checkout
+//        stage uses is GITLAB_REPO_URL in the environment block — point that
+//        at the private GitLab server once the repo is mirrored there. A
+//        PRIVATE repo also needs a credential id on the git step; see the
+//        Checkout stage.
+//
+//   4b. The ansible/ directory must be COMMITTED to the repository
+//        The deploy stages run ${WORKSPACE}/ansible/deploy.yml, so the role,
+//        the inventory and the systemd unit template have to be in the SAME
+//        repository the pipeline checks out. They are written but not tracked
+//        yet — a deploy stage fails with "inventory.ini not found" until
+//        they are committed.
 //
 //   5. The agent must be the custom jenkins-with-podman image:
 //        --net=host + /run/podman/podman.sock mounted as /var/run/docker.sock
@@ -66,6 +79,85 @@
 //        (or recreate the aqua-web / aqua-gateway containers).
 //
 // ---------------------------------------------------------------------------
+//   8. UAT / PROD deployment prerequisites (needed by the last three stages)
+//        The lab layout:
+//          192.168.147.103   DB     the PostgreSQL server — one instance, one
+//                                database and one role per environment
+//          192.168.147.104   UAT    the intranet container        user uat
+//          192.168.147.105   PROD   the intranet container, Jenkins,
+//                                the registry and Aqua           user rhai
+//
+//        .104 is also the DR site of the OTHER demo (the RHEL MCP drill);
+//        the two projects sit on it side by side, on different ports.
+//
+//        a) The environment file on each host, owned by the deploy user:
+//             /home/uat/hku-intranet/env.list     (UAT,  mode 0600)
+//             /home/rhai/hku-intranet/env.list    (PROD, mode 0600)
+//           Its contents are the RUNBOOK's Section 4.2 template
+//           (deliverable/RUNBOOK.md). Each file is its OWN — the UAT file
+//           carries UAT's own database role and password, not a copy of PROD's.
+//           The Ansible role only rewrites PORT (8097) and DB_NAME
+//           (engg_intranet_uat); the credentials are never copied across, so
+//           the UAT container cannot open the PROD database.
+//           The file holds the database password, the Entra client secret and
+//           the SSO cookie secret, so it never travels through Jenkins.
+//
+//           SSO_COOKIE_SECRET is NOT optional: the server refuses to start in
+//           production mode without it.
+//
+//        b) On .104 (UAT): python3.9 (the inventory pins it — RHEL 8 ships
+//           3.6, which ansible-core >= 2.15 rejects), the pipeline's SSH key
+//           in /home/uat/.ssh/authorized_keys, `loginctl enable-linger uat`
+//           so the systemd user manager survives a reboot, and the port open:
+//             firewall-cmd --permanent --add-port=8097/tcp
+//             firewall-cmd --reload && podman network reload
+//
+//        c) On .103 (the DB host): the two database roles and their grants —
+//             engg_uat  -> engg_intranet_uat  only
+//             engg_prod -> engg_intranet      only
+//           and pg_hba.conf rules that allow each role only from the host it
+//           belongs to. Both environments then share the server without
+//           sharing the data.
+//
+//        d) The agent container must have ansible-playbook and the SSH key
+//           /var/jenkins_home/.ssh/id_rhai108_rsa. Both are already there for
+//           the mcp-dr-pipeline job — same agent container, same key. If the
+//           agent container was recreated, re-run
+//           products/mcp-dr-pipeline/scripts/install-jenkins-tools.sh; it is
+//           idempotent.
+//
+//        Full walkthrough: ansible/README.md
+//
+// ---------------------------------------------------------------------------
+// The UAT -> APPROVAL -> PROD path
+//
+//   'Deploy & Verify' boots the image once ON THE CI HOST to prove it starts.
+//   Nothing is deployed from there. The last three stages put the image on a
+//   site:
+//
+//     Deploy UAT (Database & Application)
+//        ansible -> .103:8097, its own database engg_intranet_uat, and the
+//        readiness check proves which database it is connected to
+//     Manual Approval
+//        a human decides whether PRODUCTION gets it
+//     Deploy PROD (Database & Application)
+//        ansible -> .105:8093, database engg_intranet
+//
+//   UAT and PROD run the SAME TAG — the one this build pushed and scanned.
+//   The approval therefore decides WHETHER those exact bytes reach
+//   production, never WHICH bytes that is. The digest shown in the approval
+//   message is the registry digest that was proved byte-identical to the
+//   scanned image in the 'Push to Registry' stage.
+//
+//   UAT and PROD are two different HOSTS, separated by container name, port,
+//   environment file and DATABASE. The separate database is what makes UAT a
+//   separate environment and not a second view of production.
+//
+//   The approval is a plain Jenkins `input` step — no plugin needed. The
+//   build waits for a human, so 'options.timeout' is raised to 60 minutes and
+//   the input step carries its own 30-minute timeout.
+//
+// ---------------------------------------------------------------------------
 // Why a separate code-scan stage?
 //
 //   The runtime image is multi-stage: it ships dist/ (the Vite bundle) and
@@ -79,6 +171,45 @@
 //   the full source tree, both bun.lock files and both node_modules trees.
 //   `podman build --target builder` produces exactly that image.
 //
+// ---------------------------------------------------------------------------
+// Why the code scan runs BEFORE the build
+//
+//   The design picture (products/mcp-dr-pipeline/docs/diagrams/pipeline/
+//   Pipeline-Design-UAT-PROD.png) shows the CI band as
+//
+//     Code Scan -> Build Image -> Push to Registry -> Image Scan
+//
+//   which is also the order of the Red Hat reference pipeline, and this
+//   pipeline now does the same. The scans are split by what they need:
+//
+//     'Code Scan (secrets + dependencies)'   BEFORE the build, on the source
+//        trivy fs --scanners secret .            the working tree, no image
+//        bun audit --audit-level=high            the lockfiles, in a
+//                                                 throwaway oven/bun:1.3-alpine
+//                                                 container with the source
+//                                                 mounted — no build needed
+//
+//     'Image Scan'                            AFTER the push, on the images
+//        Aqua scan (--local and --registry)      the image that ships
+//        trivy vuln,secret --pkg-types library   ${SCAN_IMAGE} — the builder
+//                                                  stage, which still holds the
+//                                                  full frontend dependency tree
+//        trivy vuln --pkg-types os               ${FULL_IMAGE} — the runtime
+//                                                  base we actually ship
+//
+//   Why it is worth it: a hardcoded secret is caught BEFORE it is baked into
+//   a layer and pushed to the registry, and the cheap source scan fails the
+//   build in minutes instead of after the build and the push.
+//
+//   Coverage is NOT lost. The pre-build secret scan walks the source tree;
+//   the image-level secret scan still runs on ${SCAN_IMAGE}, so a secret in a
+//   base-image layer is still found. The library scan stays where it was,
+//   because the frontend dependency tree (react, vite, xlsx, react-router-dom)
+//   is invisible to a source scan — the runtime image does not carry the
+//   frontend node_modules at all. See "Why a separate code-scan stage?".
+//
+//   Note: the Trivy database (~100 MB) is downloaded on the first run and is
+//   then cached in the existing trivy-cache volume.
 // ---------------------------------------------------------------------------
 // Image version tags
 //
@@ -132,10 +263,16 @@
 //     Trivy's rules currently match NOTHING in this tree, so two real
 //     hardcoded fallbacks still survive the scanner (but not code review):
 //       server/src/db.ts          → process.env.DB_PASSWORD || 'redhat'
-//       server/src/cookieSecret.ts → process.env.SSO_COOKIE_SECRET || 'dev-only-not-secure-change-me'
+//       server/src/cookieSecret.ts → the published dev fallback, which the
+//                                    server REFUSES to start with when
+//                                    NODE_ENV=production
 //     They are low-entropy literals, not high-entropy keys, so no scanner
 //     rule matches them — the scanner is not the control here.
-//     TODO: move both into env vars / Jenkins credentials.
+//     The deployed hosts do NOT use the fallbacks: both environment files
+//     carry a real DB_PASSWORD and a real SSO_COOKIE_SECRET (see setup item
+//     8a). The source fallbacks only bite a developer running the app
+//     without an environment file.
+//     TODO: delete both fallbacks from the source.
 //
 //   * bun audit exits 1 both for real findings AND when the npm advisory
 //     registry is unreachable. A registry outage therefore fails the build.
@@ -180,6 +317,40 @@ pipeline {
         // verify container uses 8094 so it cannot collide with it.
         VERIFY_PORT   = '8094'
 
+        // The two deployment sites — TWO HOSTS, not two containers on one:
+        //   UAT   192.168.147.104  (the intranet container)         user uat
+        //   PROD  192.168.147.105  (Jenkins + the registry)         user rhai
+        //   DB    192.168.147.103  (the PostgreSQL server — one instance
+        //                           holding one database and one role per
+        //                           environment; the intranet DR site joins
+        //                           this host later)
+        //
+        // Each site gets its own port and — the part that matters — its OWN
+        // DATABASE and its OWN database role, so a UAT session never touches
+        // production data even though both databases live on the same host.
+        UAT_HOST      = '192.168.147.104'
+        UAT_PORT      = '8097'
+        UAT_DB        = 'engg_intranet_uat'
+        PROD_HOST     = '192.168.147.105'
+        PROD_PORT     = '8093'
+        PROD_DB       = 'engg_intranet'
+
+        // The repository the Checkout stage clones.
+        //
+        // TODO: this is still the PUBLIC GitHub repo. The project moves to a
+        //       PRIVATE GitLab repo — point this at the GitLab URL once it is
+        //       mirrored there, and add the credential id to the git step
+        //       (see the Checkout stage). Nothing else in the pipeline has to
+        //       change: the repo is the only thing that moves.
+        GITLAB_REPO_URL = 'https://github.com/MangoTim/hku-calendar.git'
+
+        // The controller's SSH key for Ansible. The path is relative to the
+        // CONTROLLER's home, so the same inventory works from the Jenkins
+        // container and from a developer machine. The Jenkins container's HOME
+        // is /home/server, not JENKINS_HOME, so the "~" in ansible.cfg would
+        // not resolve — the deploy stages export ANSIBLE_PRIVATE_KEY_FILE.
+        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_rhai108_rsa'
+
         // IMAGE_VERSION / FULL_IMAGE / SCAN_IMAGE are resolved at run time by
         // the 'Resolve Version' stage — they depend on the VERSION file and
         // on the build date, neither of which the environment block can read.
@@ -187,7 +358,9 @@ pipeline {
 
     options {
         buildDiscarder(logRotator(numToKeepStr: '10'))
-        timeout(time: 25, unit: 'MINUTES')
+        // 60 minutes, not 25: the build now waits at the approval gate for a
+        // human. The input step has its own 30-minute timeout on top of this.
+        timeout(time: 60, unit: 'MINUTES')
         disableConcurrentBuilds()
     }
 
@@ -195,8 +368,15 @@ pipeline {
 
         stage('Checkout') {
             steps {
+                // TODO: the repository moves from public GitHub to a PRIVATE
+                //       GitLab server. A private repo needs a credential on
+                //       this step, e.g.
+                //         git branch: 'main', credentialsId: 'gitlab-hku-calendar', url: "${GITLAB_REPO_URL}"
+                //       and the credential has to be added in
+                //       Manage Jenkins -> Credentials first (see the setup
+                //       notes at the top of this file).
                 git branch: 'main',
-                    url: 'https://github.com/MangoTim/hku-calendar.git'
+                    url: "${GITLAB_REPO_URL}"
             }
         }
 
@@ -229,6 +409,92 @@ pipeline {
 
                     echo "Image version : ${env.IMAGE_VERSION}"
                     echo "Full image ref: ${env.FULL_IMAGE}"
+                }
+            }
+        }
+
+        stage('Code Scan (secrets + dependencies)') {
+            // BEFORE the build, on the SOURCE TREE. Nothing is built yet, so
+            // this stage needs no image: it reads the working tree and the
+            // lockfiles. A hardcoded secret is caught here, before it is
+            // baked into a layer and pushed to the registry.
+            steps {
+                sh '''
+                    set -u
+
+                    # ------------------------------------------------------------------
+                    # 1. Trivy — hardcoded secrets in the SOURCE TREE.
+                    #    `trivy fs` walks a directory. It needs no image and no
+                    #    container runtime socket, only the Trivy database
+                    #    (cached in the trivy-cache volume after the first run).
+                    #    HARD GATE: --exit-code 1 turns any detected secret into
+                    #    a build failure.
+                    # ------------------------------------------------------------------
+                    SECRET_RC=0
+                    podman run --rm --name hku-trivy-fs-${BUILD_NUMBER} \
+                        --network host --security-opt label=disable \
+                        -v trivy-cache:/root/.cache/trivy \
+                        -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
+                        -v ${WORKSPACE}:/src \
+                        ${TRIVY_IMAGE} \
+                        fs --scanners secret \
+                            --exit-code 1 \
+                            --format table \
+                            --skip-dirs "node_modules,dist,.git,backups" \
+                            /src > trivy-secret-report.txt 2>&1 || SECRET_RC=$?
+
+                    cat trivy-secret-report.txt
+                    echo "trivy (source secrets) exit code: ${SECRET_RC}"
+
+                    # ------------------------------------------------------------------
+                    # 2. bun audit — dependency CVEs straight from the lockfiles.
+                    #    `bun audit` reads ONLY the lockfile, so it needs neither
+                    #    a build nor node_modules: the source tree is mounted
+                    #    into a throwaway bun container and the audit runs
+                    #    there. Root workspace first, then server/ (it has its
+                    #    own lockfile).
+                    # ------------------------------------------------------------------
+                    BUN_RC=0
+                    podman run --rm --name hku-audit-fs-${BUILD_NUMBER} \
+                        --network host --security-opt label=disable \
+                        --entrypoint sh -w /app oven/bun:1.3-alpine \
+                        -c '
+                            rc=0
+                            echo "### bun audit — workspace root"
+                            bun audit --audit-level=high || rc=$?
+                            cd server
+                            echo ""
+                            echo "### bun audit — server/"
+                            bun audit --audit-level=high || rc=$?
+                            exit $rc
+                        ' > bun-audit.txt 2>&1 || BUN_RC=$?
+
+                    cat bun-audit.txt
+                    echo "bun audit exit code: ${BUN_RC}"
+
+                    # ------------------------------------------------------------------
+                    # Gate: a secret anywhere in the source tree.
+                    # ------------------------------------------------------------------
+                    if [ "${SECRET_RC}" -ne 0 ]; then
+                        echo "BLOCKED: Trivy detected a secret in the source tree (or the scan itself failed) — see trivy-secret-report.txt"
+                        exit 1
+                    fi
+
+                    # ------------------------------------------------------------------
+                    # Gate: HIGH/CRITICAL dependency advisories.
+                    # ------------------------------------------------------------------
+                    if [ "${BUN_RC}" -ne 0 ]; then
+                        echo "BLOCKED: bun audit reported HIGH/CRITICAL dependency advisories (or the npm advisory registry was unreachable) — see bun-audit.txt"
+                        exit 1
+                    fi
+
+                    echo "Code scan OK: no secrets in the source tree, no HIGH/CRITICAL dependency advisories."
+                '''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'bun-audit.txt,trivy-secret-report.txt',
+                                     allowEmptyArchive: true
                 }
             }
         }
@@ -303,11 +569,26 @@ pipeline {
                         echo "BLOCKED: registry digest (${REG_DIGEST}) does not match the scanned image digest (${LOCAL_DIGEST})."
                         exit 1
                     fi
+
+                    # Keep the digest for the approval gate: the message the
+                    # human reads has to name the exact bytes PROD would get.
+                    echo "${REG_DIGEST}" > image-digest.txt
                 '''
+                script {
+                    env.IMAGE_DIGEST = readFile('image-digest.txt').trim()
+                    echo "Image digest : ${env.IMAGE_DIGEST}"
+                }
             }
         }
 
-        stage('Aqua Image Scan') {
+        stage('Image Scan') {
+            // Every scan that needs an IMAGE happens here, after the push:
+            //   * Aqua        — the image that ships, local and registry copy
+            //   * Trivy lib   — ${SCAN_IMAGE}, the builder stage, which still
+            //                   holds the full frontend dependency tree
+            //   * Trivy os    — ${FULL_IMAGE}, the runtime base we ship
+            // The source-tree scans live in 'Code Scan (secrets + dependencies)'
+            // before the build.
             steps {
                 withCredentials([usernamePassword(
                     credentialsId: "${AQUA_CREDS_ID}",
@@ -405,60 +686,31 @@ pipeline {
                         grep -oE "Image Is (Compliant|Non-compliant)" aqua-registry-report.html || true
                     '''
                 }
-            }
-            post {
-                always {
-                    archiveArtifacts artifacts: 'aqua-report.html,aqua-scan.err,aqua-registry-report.html,aqua-registry-scan.err',
-                                     allowEmptyArchive: true
-                }
-            }
-        }
 
-        stage('Code Scan (dependencies + secrets)') {
-            steps {
+                // ------------------------------------------------------------------
+                // Trivy, on the IMAGES.
+                //
+                //   library  on ${SCAN_IMAGE} — the builder stage, which still
+                //           holds the full frontend dependency tree (react,
+                //           vite, xlsx, react-router-dom). The runtime image
+                //           does not carry the frontend node_modules at all,
+                //           so this scan cannot move to the source tree.
+                //   os       on ${FULL_IMAGE}  — the runtime base we ship.
+                //
+                // HARD GATE: --exit-code 1 turns any HIGH/CRITICAL library
+                // finding, any detected secret, and any CRITICAL OS CVE into a
+                // build failure.
+                // ------------------------------------------------------------------
                 sh '''
                     set -u
 
-                    # ------------------------------------------------------------------
-                    # 1. bun audit — native bun.lock audit, run inside the builder
-                    #    image (it already has bun + both lockfiles + node_modules).
-                    #    Root workspace first, then server/ (separate lockfile).
-                    # ------------------------------------------------------------------
-                    BUN_RC=0
-                    podman run --rm --name hku-audit-${BUILD_NUMBER} \
-                        --network host --security-opt label=disable \
-                        --entrypoint sh -w /app ${SCAN_IMAGE} \
-                        -c '
-                            rc=0
-                            echo "### bun audit — workspace root"
-                            bun audit --audit-level=high || rc=$?
-                            cd server
-                            echo ""
-                            echo "### bun audit — server/"
-                            bun audit --audit-level=high || rc=$?
-                            exit $rc
-                        ' > bun-audit.txt 2>&1 || BUN_RC=$?
-
-                    cat bun-audit.txt
-                    echo "bun audit exit code: ${BUN_RC}"
-
-                    # ------------------------------------------------------------------
-                    # 2. Trivy — library CVEs + hardcoded secrets across BOTH
-                    #    dependency trees (frontend + server), scanned against the
-                    #    builder image so the frontend packages are visible.
-                    #    HARD GATE: --exit-code 1 turns any HIGH/CRITICAL finding
-                    #    (or any detected secret) into a build failure.
-                    # ------------------------------------------------------------------
-                    TRIVY_RC=0
                     # The docker socket is REQUIRED: Trivy resolves the target
                     # image through a container runtime API, and without the
-                    # socket it can only reach a remote registry. It then
-                    # fails with:
-                    #   unable to find the specified image "hku-intranet-scan:N"
-                    #   in ["docker" "containerd" "podman" "remote"]
-                    # On this host /var/run/docker.sock is a symlink to
+                    # socket it can only reach a remote registry. On this host
+                    # /var/run/docker.sock is a symlink to
                     # /run/podman/podman.sock, so the same mount works for
                     # both the Aqua scanner and Trivy.
+                    TRIVY_RC=0
                     podman run --rm --name hku-trivy-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v /var/run/docker.sock:/var/run/docker.sock \
@@ -476,13 +728,13 @@ pipeline {
                     echo "trivy (app dependencies) exit code: ${TRIVY_RC}"
 
                     # ------------------------------------------------------------------
-                    # 3. Trivy — OS packages of the image we actually ship.
-                    #    HARD GATE on CRITICAL. The runtime base is
-                    #    oven/bun:1.3-alpine, which currently carries 0 CRITICAL
-                    #    and 4 HIGH (all with a fix available in a newer alpine
-                    #    release). Gating on HIGH too would block the build on a
-                    #    base-image update we do not control, so HIGH is
-                    #    reported and CRITICAL is the line that stops a build.
+                    # OS packages of the image we actually ship.
+                    # HARD GATE on CRITICAL. The runtime base is
+                    # oven/bun:1.3-alpine, which currently carries 0 CRITICAL
+                    # and 4 HIGH (all with a fix available in a newer alpine
+                    # release). Gating on HIGH too would block the build on a
+                    # base-image update we do not control, so HIGH is
+                    # reported and CRITICAL is the line that stops a build.
                     # ------------------------------------------------------------------
                     TRIVY_OS_RC=0
                     podman run --rm --name hku-trivy-os-${BUILD_NUMBER} \
@@ -515,36 +767,22 @@ pipeline {
                             --format table \
                             ${FULL_IMAGE} >> trivy-os-report.txt 2>&1 || true
 
-                    # ------------------------------------------------------------------
-                    # Gate: HIGH/CRITICAL dependency advisories.
-                    # ------------------------------------------------------------------
-                    if [ "${BUN_RC}" -ne 0 ]; then
-                        echo "BLOCKED: bun audit reported HIGH/CRITICAL dependency advisories (or the npm advisory registry was unreachable) — see bun-audit.txt"
-                        exit 1
-                    fi
-
-                    # ------------------------------------------------------------------
-                    # Gate: Trivy — HIGH/CRITICAL library CVEs + detected secrets.
-                    # ------------------------------------------------------------------
                     if [ "${TRIVY_RC}" -ne 0 ]; then
                         echo "BLOCKED: Trivy reported HIGH/CRITICAL findings, detected a secret, or the scan itself failed — see trivy-report.txt"
                         exit 1
                     fi
 
-                    # ------------------------------------------------------------------
-                    # Gate: Trivy — CRITICAL OS CVEs in the shipped base image.
-                    # ------------------------------------------------------------------
                     if [ "${TRIVY_OS_RC}" -ne 0 ]; then
                         echo "BLOCKED: Trivy reported a CRITICAL OS vulnerability in the runtime image — see trivy-os-report.txt"
                         exit 1
                     fi
 
-                    echo "Code scan OK: no HIGH/CRITICAL dependency advisories, no detected secrets, no CRITICAL OS CVEs."
+                    echo "Image scan OK: no HIGH/CRITICAL library CVEs, no detected secrets, no CRITICAL OS CVEs."
                 '''
             }
             post {
                 always {
-                    archiveArtifacts artifacts: 'bun-audit.txt,trivy-report.txt,trivy-os-report.txt',
+                    archiveArtifacts artifacts: 'aqua-report.html,aqua-scan.err,aqua-registry-report.html,aqua-registry-scan.err,trivy-report.txt,trivy-os-report.txt',
                                      allowEmptyArchive: true
                 }
             }
@@ -554,6 +792,13 @@ pipeline {
             // CI/CD proof: spin up the scanned image on a spare port, hit the
             // health endpoint and the SPA root, and fail the build if either
             // is missing. Cleans the container up afterwards.
+            //
+            // The image no longer carries a default DB_HOST / DB_USER, and in
+            // production mode it refuses to boot without SSO_COOKIE_SECRET —
+            // so the verify container gets throwaway values for both. The DB
+            // points at a closed port on purpose: the CI host has no
+            // PostgreSQL, and pointing at a refused connection proves the
+            // degraded-start path (liveness up, readiness 503) works.
             steps {
                 sh '''
                     set -eux
@@ -561,6 +806,11 @@ pipeline {
                         --network host \
                         -e HOST=127.0.0.1 \
                         -e PORT=${VERIFY_PORT} \
+                        -e SSO_COOKIE_SECRET=ci-throwaway-secret-not-used-anywhere \
+                        -e DB_HOST=127.0.0.1 \
+                        -e DB_PORT=1 \
+                        -e DB_USER=ci_throwaway \
+                        -e DB_NAME=engg_intranet \
                         ${FULL_IMAGE}
 
                     # Wait for the API to finish initDb() and start listening.
@@ -581,13 +831,116 @@ pipeline {
                              podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
                              exit 1; }
 
-                    echo "Webpage verified: /health ok + SPA root div on 127.0.0.1:${VERIFY_PORT}"
+                    # Readiness must report the database as down (503 degraded)
+                    # rather than the container pretending to be healthy. This
+                    # is what an orchestrator readiness probe keys off.
+                    READY_CODE=$(curl -s -o /tmp/hku-ready.json -w '%{http_code}' \
+                        "http://127.0.0.1:${VERIFY_PORT}/health/ready" || true)
+                    cat /tmp/hku-ready.json || true
+                    echo ""
+                    [ "${READY_CODE}" = "503" ] \
+                        || { echo "BLOCKED: /health/ready returned ${READY_CODE}, expected 503 (no database in CI)"; \
+                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             exit 1; }
+
+                    echo "Webpage verified: /health ok + SPA root div + readiness 503 (degraded) on 127.0.0.1:${VERIFY_PORT}"
                 '''
             }
             post {
                 always {
                     sh 'podman rm -f hku-intranet-verify-${BUILD_NUMBER} || true'
                 }
+            }
+        }
+
+        stage('Deploy UAT (Database & Application)') {
+            // The three chips of the design picture, in one stage:
+            //
+            //   Pull Image   the role pulls the scanned tag from the registry
+            //   Deploy       the role installs and restarts the systemd unit
+            //   Deploy Database & Application
+            //                the application creates its OWN database on the
+            //                PostgreSQL server, and the readiness check proves
+            //                which database it is actually connected to
+            //
+            // UAT is 192.168.147.104 — the host that also runs the other
+            // project's DR site. The database is on .103 (the data tier),
+            // reached over the network with UAT's own role.
+            steps {
+                sh '''
+                    set -eux
+
+                    # The Jenkins container's HOME is /home/server, not
+                    # JENKINS_HOME, so the "~/.ssh/id_rhai108_rsa" in
+                    # ansible.cfg would not resolve. The key is named here.
+                    export ANSIBLE_PRIVATE_KEY_FILE=${ANSIBLE_KEY}
+
+                    cd ${WORKSPACE}/ansible
+                    ansible-playbook -i inventory.ini deploy.yml \
+                        -e intranet_target=intranet_uat \
+                        -e intranet_image=${FULL_IMAGE}
+
+                    # Checked from HERE, not from the site: that proves the
+                    # network path and the firewall, not only that the
+                    # container is alive on its own host.
+                    curl -fsS "http://${UAT_HOST}:${UAT_PORT}/health"
+                    echo ""
+                    READY=$(curl -fsS "http://${UAT_HOST}:${UAT_PORT}/health/ready")
+                    echo "${READY}"
+                    echo "${READY}" | grep -q "\"database\":\"${UAT_DB}\"" \
+                        || { echo "BLOCKED: UAT is serving the wrong database, expected ${UAT_DB}"; exit 1; }
+
+                    echo "UAT deployed: http://${UAT_HOST}:${UAT_PORT}/  (database ${UAT_DB})"
+                '''
+            }
+        }
+
+        stage('Manual Approval') {
+            // The human gate. UAT is up and checked; a human decides whether
+            // PRODUCTION gets it.
+            //
+            // `input` is core Jenkins — no plugin needed. Nothing clicked
+            // within the timeout aborts the build, and "Reject" aborts it too.
+            // The tag and the digest shown here are the ones the UAT site is
+            // running right now, so the decision is about THOSE bytes.
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: """Promote ${FULL_IMAGE} to production?
+
+  image    : ${FULL_IMAGE}
+  digest   : ${IMAGE_DIGEST}
+  UAT      : http://${UAT_HOST}:${UAT_PORT}/   (health ok, database ${UAT_DB})
+  PROD     : http://${PROD_HOST}:${PROD_PORT}/
+
+The SAME tag and the SAME digest that just passed the UAT check will be deployed to production.""",
+                          ok: 'Promote to PROD'
+                }
+            }
+        }
+
+        stage('Deploy PROD (Database & Application)') {
+            // The same role, the other target. The image is NOT rebuilt: the
+            // site pulls the very tag that UAT is running.
+            steps {
+                sh '''
+                    set -eux
+
+                    export ANSIBLE_PRIVATE_KEY_FILE=${ANSIBLE_KEY}
+
+                    cd ${WORKSPACE}/ansible
+                    ansible-playbook -i inventory.ini deploy.yml \
+                        -e intranet_target=intranet_prod \
+                        -e intranet_image=${FULL_IMAGE}
+
+                    curl -fsS "http://${PROD_HOST}:${PROD_PORT}/health"
+                    echo ""
+                    READY=$(curl -fsS "http://${PROD_HOST}:${PROD_PORT}/health/ready")
+                    echo "${READY}"
+                    echo "${READY}" | grep -q "\"database\":\"${PROD_DB}\"" \
+                        || { echo "BLOCKED: PROD is serving the wrong database, expected ${PROD_DB}"; exit 1; }
+
+                    echo "PROD deployed: http://${PROD_HOST}:${PROD_PORT}/  (database ${PROD_DB})"
+                '''
             }
         }
     }
@@ -610,7 +963,9 @@ pipeline {
                 podman rm -f aqua-scan-${BUILD_NUMBER} \
                              aqua-scan-reg-${BUILD_NUMBER} \
                              hku-audit-${BUILD_NUMBER} \
+                             hku-audit-fs-${BUILD_NUMBER} \
                              hku-trivy-${BUILD_NUMBER} \
+                             hku-trivy-fs-${BUILD_NUMBER} \
                              hku-trivy-os-${BUILD_NUMBER} \
                              hku-trivy-os-high-${BUILD_NUMBER} \
                              hku-intranet-verify-${BUILD_NUMBER} 2>/dev/null || true
@@ -630,15 +985,18 @@ pipeline {
             '''
         }
         success {
-            echo "Pipeline SUCCESS — ${env.FULL_IMAGE} passed the Aqua image scan and the code scan"
+            echo "Pipeline SUCCESS — ${env.FULL_IMAGE} was scanned, checked in UAT, approved and deployed to PROD"
             emailext (
                 subject: "✅ Build #${BUILD_NUMBER} PASSED — ${env.FULL_IMAGE}",
                 body: """<h2>HKU ENGG Intranet — CI/CD — Build #${BUILD_NUMBER} PASSED</h2>
                     <p>Image: <code>${env.FULL_IMAGE}</code></p>
                     <p>Aqua image scan: <b>Image Is Compliant</b> (malware, root user, sensitive data)</p>
-                    <p>Code scan: no HIGH/CRITICAL dependency advisories, no detected secrets, no CRITICAL OS CVEs</p>
+                    <p>Code scan: no secrets in the source tree, no HIGH/CRITICAL dependency advisories, no CRITICAL OS CVEs</p>
                     <p>Deploy verify: /health + SPA root ok on <code>127.0.0.1:${VERIFY_PORT}</code></p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">aqua-report.html, bun-audit.txt, trivy-report.txt, trivy-os-report.txt</a><br>
+                    <p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>) — approved for production</p>
+                    <p><b>PROD</b>: <a href=\"http://${PROD_HOST}:${PROD_PORT}/\">http://${PROD_HOST}:${PROD_PORT}/</a> (database <code>${PROD_DB}</code>)</p>
+                    <p>Same tag and digest in both — UAT and PROD run the identical image.</p>
+                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">aqua-report.html, bun-audit.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
                        Console: <a href=\"${BUILD_URL}console\">build console</a><br>
                        Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,
@@ -652,8 +1010,8 @@ pipeline {
                 subject: "❌ Build #${BUILD_NUMBER} FAILED",
                 body: """<h2>HKU ENGG Intranet — CI/CD — Build #${BUILD_NUMBER} FAILED</h2>
                     <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
-                    <p>Check the console for the failure stage.</p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">aqua-report.html, bun-audit.txt, trivy-report.txt, trivy-os-report.txt</a><br>
+                    <p>Check the console for the failure stage. If it stopped at <b>Manual Approval</b>, nothing was deployed to production.</p>
+                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">aqua-report.html, bun-audit.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
                        Console: <a href=\"${BUILD_URL}console\">build console</a><br>
                        Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,

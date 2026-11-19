@@ -17,11 +17,12 @@ export type AuditAction =
   | 'SSO_LOGIN_DENIED'        // signed in but email not in allowlist
   | 'LOCAL_ADMIN_LOGIN'       // local_admin cookie minted
   | 'LOGOUT'
-  | 'ADMIN_AUTH_FAILURE'      // requireAdmin 401
+  | 'ADMIN_AUTH_FAILURE'      // requireAdmin / requireAuditor 401
   // SSO allowlist CRUD
   | 'SSO_USER_CREATE'
   | 'SSO_USER_UPDATE'
   | 'SSO_USER_DELETE'
+  | 'SSO_USER_SELF_UPDATE'
   // SSO config
   | 'SSO_CONFIG_UPDATE'
   // Holidays
@@ -30,6 +31,24 @@ export type AuditAction =
   | 'HOLIDAY_IMPORT'
   | 'HOLIDAY_IMPORT_REMOVE'
   | 'HOLIDAY_RESET'
+  // Business objects — emitted by the server for the paths that reach the
+  // API, and by the browser for the paths that live in localStorage.
+  | 'BOOKING_CREATE'
+  | 'BOOKING_UPDATE'
+  | 'BOOKING_CANCEL'
+  | 'LEAVE_CREATE'
+  | 'LEAVE_UPDATE'
+  | 'LEAVE_CANCEL'
+  | 'ROOM_CREATE'
+  | 'ROOM_UPDATE'
+  | 'ROOM_DELETE'
+  | 'TASK_CREATE'
+  | 'TASK_UPDATE'
+  | 'TASK_PROGRESS'
+  | 'TASK_DELETE'
+  | 'ANNOUNCEMENT_CREATE'
+  | 'ANNOUNCEMENT_UPDATE'
+  | 'ANNOUNCEMENT_DELETE'
   // Email
   | 'EMAIL_IT_SUPPORT_SENT'
   | 'EMAIL_IT_SUPPORT_FAILED'
@@ -37,7 +56,11 @@ export type AuditAction =
   | 'EMAIL_TEST_FAILED'
   | 'EMAIL_TEMPLATE_UPDATE'
   | 'EMAIL_TEMPLATE_RENDER'
-  | 'EMAIL_CONFIG_UPDATE';
+  | 'EMAIL_CONFIG_UPDATE'
+  // Database backup / restore
+  | 'DB_BACKUP_CREATE'
+  | 'DB_BACKUP_RESTORE'
+  | 'DB_BACKUP_DELETE';
 
 export interface AuditParams {
   actorUsername: string;

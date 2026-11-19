@@ -3,6 +3,7 @@
 import type { Announcement } from './types';
 import { ANNOUNCEMENTS } from './data';
 import { fmt } from './app';
+import { emitAudit } from './audit';
 
 const LS_KEY = 'engg_user_announcements';
 
@@ -72,6 +73,12 @@ export const Announcements = {
     };
     list.push(full);
     persistUser(list);
+    emitAudit({
+      actionType: 'ANNOUNCEMENT_CREATE',
+      resourceType: 'announcement',
+      resourceId: full.id,
+      summary: `published announcement "${full.title}"`
+    });
     return full;
   },
 
@@ -87,6 +94,12 @@ export const Announcements = {
     if (ui >= 0) userList[ui] = merged;
     else userList.push(merged);
     persistUser(userList);
+    emitAudit({
+      actionType: 'ANNOUNCEMENT_UPDATE',
+      resourceType: 'announcement',
+      resourceId: merged.id,
+      summary: `edited announcement "${merged.title}" (fields=${Object.keys(patch).join(',') || 'none'})`
+    });
     return merged;
   },
 
@@ -94,8 +107,15 @@ export const Announcements = {
     const userList = mergeWithUser([], loadUser());
     const ui = userList.findIndex(a => a.id === Number(id));
     if (ui < 0) return false;
+    const before = userList[ui];
     userList.splice(ui, 1);
     persistUser(userList);
+    emitAudit({
+      actionType: 'ANNOUNCEMENT_DELETE',
+      resourceType: 'announcement',
+      resourceId: before.id,
+      summary: `deleted announcement "${before.title}"`
+    });
     return true;
   },
 

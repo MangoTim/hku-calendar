@@ -3,7 +3,7 @@
 import { useState, useMemo } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { USERS } from '../lib/data';
+import { useUsers } from '../contexts/UsersContext';
 import { fmt } from '../lib/app';
 
 // Stable color hash for the avatar circle on each user row.
@@ -19,26 +19,42 @@ function avatarColor(name: string | undefined | null): string {
 
 export function Login() {
   const { session, signIn } = useAuth();
+  const { users } = useUsers();
   const nav = useNavigate();
   const [q, setQ] = useState('');
   const [pickedId, setPickedId] = useState<number | null>(null);
 
-  // Already logged in → bounce to dashboard
-  if (session) return <Navigate to="/dashboard" replace />;
+  // The picker lists every account an admin can sign in with locally:
+  // the seed USERS + admin-created LOCAL users (LS-backed).
+  // SSO accounts are excluded — they authenticate through Entra (the
+  // "Sign in with HKU SSO" button above), not through this list.
+  // Disabled accounts are hidden: signIn() would refuse them anyway.
+  const pickerUsers = useMemo(
+    () => users.filter(u => u.source !== 'SSO' && u.enabled !== false),
+    [users]
+  );
 
   const list = useMemo(() => {
     const term = q.trim().toLowerCase();
-    const sorted = [...USERS].sort((a, b) => a.id - b.id);
+    const sorted = [...pickerUsers].sort((a, b) => a.id - b.id);
     if (!term) return sorted;
-    return sorted.filter(u =>
-      u.username.toLowerCase().includes(term) ||
-      u.displayName.toLowerCase().includes(term) ||
-      u.team.toLowerCase().includes(term) ||
-      u.title.toLowerCase().includes(term)
-    );
-  }, [q]);
+    // A colleague searching for himself types whatever he knows himself by —
+    // "Mike", "mike.wong", "m.wong@hku.hk". Match the whole phrase against
+    // any of the row's fields, OR any single word of it, so a partial name
+    // still finds the account instead of an empty list.
+    const words = term.split(/\s+/).filter(Boolean);
+    return sorted.filter(u => {
+      const hay = `${u.username} ${u.displayName} ${u.team} ${u.title} ${u.email ?? ''}`.toLowerCase();
+      if (hay.includes(term)) return true;
+      return words.some(w => w.length >= 2 && hay.includes(w));
+    });
+  }, [q, pickerUsers]);
 
-  const picked = pickedId ? USERS.find(u => u.id === pickedId) ?? null : null;
+  const picked = pickedId ? pickerUsers.find(u => u.id === pickedId) ?? null : null;
+
+  // Already logged in → bounce to dashboard. Kept below every hook so
+  // the hook count never changes between renders.
+  if (session) return <Navigate to="/dashboard" replace />;
 
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();

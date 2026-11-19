@@ -17,18 +17,40 @@ pg.types.setTypeParser(1082, (val: string) => val);        // date → 'YYYY-MM-
 pg.types.setTypeParser(1083, (val: string) => val);        // time → 'HH:MM:SS'
 pg.types.setTypeParser(1266, (val: string) => val);        // timetz → 'HH:MM:SS+Z'
 
-const HOST = process.env.DB_HOST || '192.168.147.103';
+// Connection settings come from the environment only. There is deliberately
+// NO built-in host and NO built-in password: the image used to carry the
+// provider's development host and a development password, which meant a
+// customer who forgot to override them got a silent connection timeout to
+// an unreachable address instead of a clear "you forgot to set this"
+// message. DB_HOST is required; DB_PASSWORD is required unless the server
+// trusts the connection (e.g. a local socket or a pg_hba trust rule).
+const HOST = (process.env.DB_HOST || '').trim();
 const PORT = Number(process.env.DB_PORT || 5432);
-const USER = process.env.DB_USER || 'postgres';
-const PASSWORD = process.env.DB_PASSWORD || 'redhat';
-const DATABASE = process.env.DB_NAME || 'engg_intranet';
+const USER = (process.env.DB_USER || '').trim();
+const PASSWORD = process.env.DB_PASSWORD || '';
+const DATABASE = (process.env.DB_NAME || 'engg_intranet').trim();
 
 const { Pool: PgPool } = pg;
 
 let pool: pg.Pool | null = null;
 
+/** True once the schema exists and the seed has run. False while the
+ *  database is unreachable — /health/ready reports this. */
+let dbReady = false;
+
+/** How long to wait for a TCP connection to PostgreSQL before giving up.
+ *  Without this, `pg` waits forever and a wrong DB_HOST hangs the
+ *  container at boot instead of reporting the problem. */
+const CONNECT_TIMEOUT_MS = Number(process.env.DB_CONNECT_TIMEOUT_MS || 5000);
+
+/** How often to re-try the schema/seed while the database is down. */
+const RECONNECT_INTERVAL_MS = Number(process.env.DB_RECONNECT_INTERVAL_MS || 5000);
+
 async function ensureDatabaseExists(): Promise<void> {
-  const adminPool = new PgPool({ host: HOST, port: PORT, user: USER, password: PASSWORD, database: 'postgres' });
+  const adminPool = new PgPool({
+    host: HOST, port: PORT, user: USER, password: PASSWORD, database: 'postgres',
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS
+  });
   try {
     const r = await adminPool.query('SELECT 1 FROM pg_database WHERE datname = $1', [DATABASE]);
     if (r.rowCount === 0) {
@@ -179,16 +201,41 @@ async function ensureSchema(): Promise<void> {
     -- changes take effect on the next run.
     --
     -- LEAVE_DIGEST_DEFAULT_RECIPIENT: fallback recipient used when no
-    -- user has the relevant Profile preference enabled. Lets the demo
-    -- deliver a digest to a known mailbox even before any user has
-    -- toggled their preferences on, so the feature can be verified
-    -- without configuring SSO opt-in. Admins can clear or change it on
-    -- /admin/email.
+    -- user has the relevant Profile preference enabled. Seeded EMPTY on
+    -- purpose — this value ships inside the image, and a provider-side
+    -- mailbox baked into a customer deployment would send the customer's
+    -- leave data to the wrong party. Until an admin sets a real address
+    -- on /admin/email the digest job logs "skipped — no recipient
+    -- configured" and sends nothing, which is the correct default.
     INSERT INTO app_config (key, value) VALUES
         ('LEAVE_DIGEST_ENABLED',                  'true'),
         ('LEAVE_DIGEST_HOUR',                     '8'),
         ('WEEKLY_LEAVE_REPORT_HOUR',             '8'),
-        ('LEAVE_DIGEST_DEFAULT_RECIPIENT',        'tim.wong@rainbowtech.com.hk')
+        ('LEAVE_DIGEST_DEFAULT_RECIPIENT',        ''),
+        ('LEAVE_DIGEST_TIMEZONE',                 'Asia/Hong_Kong')
+      ON CONFLICT (key) DO NOTHING;
+
+    -- Scheduled database backup. The server owns the PostgreSQL side of
+    -- the backup, so unlike the browser's localStorage snapshot this one
+    -- CAN run unattended — the scheduler in scheduler.ts re-reads these
+    -- rows on every tick, so an admin's edit on /admin/backup takes
+    -- effect on the next run without a redeploy.
+    --
+    -- BACKUP_SCHEDULE_TIMEZONE: empty means "use the deployment time
+    -- zone" (LEAVE_DIGEST_TIMEZONE / APP_TIMEZONE / Asia/Hong_Kong).
+    -- BACKUP_SCHEDULE_DAY_OF_MONTH is capped at 28 so every month has
+    -- the day.
+    INSERT INTO app_config (key, value) VALUES
+        ('BACKUP_SCHEDULE_ENABLED',         'true'),
+        ('BACKUP_SCHEDULE_FREQUENCY',       'DAILY'),
+        ('BACKUP_SCHEDULE_HOUR',            '2'),
+        ('BACKUP_SCHEDULE_DAY_OF_WEEK',     '1'),
+        ('BACKUP_SCHEDULE_DAY_OF_MONTH',    '1'),
+        ('BACKUP_SCHEDULE_CUSTOM_CRON',     ''),
+        ('BACKUP_SCHEDULE_RETENTION',       '7'),
+        ('BACKUP_SCHEDULE_TIMEZONE',        ''),
+        ('BACKUP_SCHEDULE_LAST_RUN_AT',     ''),
+        ('BACKUP_SCHEDULE_LAST_RUN_RESULT', '')
       ON CONFLICT (key) DO NOTHING;
 
     -- leave_records — mirror of the FE localStorage leave. The FE books
@@ -240,6 +287,80 @@ async function ensureSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_booking_records_date     ON booking_records (date);
     CREATE INDEX IF NOT EXISTS idx_booking_records_team     ON booking_records (team);
     CREATE INDEX IF NOT EXISTS idx_booking_records_booked_by ON booking_records (booked_by_source, booked_by_id);
+
+    -- booking_ref_seq hands out the ref of every NEW booking (RB-1000,
+    -- RB-1001, …). The ref used to be counted up by the browser from the
+    -- fixtures, so two people filing at the same moment both picked the
+    -- same number and the second write silently overwrote the first.
+    -- The sequence is the same trick leave_records_id_seq /
+    -- task_records_id_seq use: the server owns the identity, so every
+    -- browser addresses the same booking by the same ref. It starts at
+    -- 1000, clear of the fixture refs (RB-0001..RB-0008) and of the
+    -- refs older browsers already generated.
+    CREATE SEQUENCE IF NOT EXISTS booking_ref_seq START 1000;
+
+    -- app_users — the admin-managed LOCAL/DEMO account directory.
+    --
+    -- Until now the seed USERS lived only in the browser bundle and the
+    -- admin-created ones only in localStorage, so an account an admin
+    -- created on one laptop was invisible on every other one (it never
+    -- showed up on the /login picker in a fresh browser). The database
+    -- is now the shared copy: the bundle seeds are written here at boot
+    -- (see server/src/seedUsers.ts) and admin edits land here too.
+    --
+    -- SSO accounts live in sso_users (a different table, ids >= 10000);
+    -- this table only holds LOCAL/DEMO accounts so the two never
+    -- collide. Seed rows keep their bundle id (1..24); admin-created
+    -- rows get ids from app_users_id_seq (starts at 900000) so they can
+    -- never collide with a seed id.
+    CREATE TABLE IF NOT EXISTS app_users (
+      id            INTEGER     PRIMARY KEY,
+      username      TEXT        NOT NULL,
+      display_name  TEXT        NOT NULL,
+      email         TEXT        NOT NULL DEFAULT '',
+      team          TEXT        NOT NULL DEFAULT 'Unassigned',
+      title         TEXT        NOT NULL DEFAULT '',
+      role          TEXT        NOT NULL CHECK (role IN ('USER','TASK_MANAGER','ADMIN','AUDITOR')),
+      source        TEXT        NOT NULL DEFAULT 'LOCAL' CHECK (source IN ('LOCAL','DEMO','SSO')),
+      enabled       BOOLEAN     NOT NULL DEFAULT TRUE,
+      morning_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      monday_report_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
+      origin        TEXT        NOT NULL DEFAULT 'ADMIN' CHECK (origin IN ('SEED','ADMIN')),
+      created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_app_users_username_lower ON app_users (lower(username));
+    CREATE INDEX IF NOT EXISTS idx_app_users_role ON app_users (role);
+    CREATE SEQUENCE IF NOT EXISTS app_users_id_seq START 900000;
+
+    -- task_records — the shared task list.
+    --
+    -- Same story as leave_records / booking_records: the browser keeps a
+    -- localStorage cache, the database holds the durable copy, so a task
+    -- assigned to a colleague shows up in THEIR browser too. The seed
+    -- TASKS[] fixtures are written here at boot (source = 'SEED') and
+    -- keep their bundle id (1..10); a task created in the app gets an id
+    -- from task_records_id_seq (starts at 1000) so it can never collide
+    -- with a fixture id.
+    CREATE TABLE IF NOT EXISTS task_records (
+      id                BIGINT       PRIMARY KEY,
+      title             TEXT         NOT NULL,
+      description       TEXT         NOT NULL DEFAULT '',
+      status            TEXT         NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','IN_PROGRESS','DONE')),
+      priority          TEXT         NOT NULL DEFAULT 'NORMAL' CHECK (priority IN ('HIGH','NORMAL','LOW')),
+      due_date          DATE         NOT NULL,
+      assigned_by_id    INTEGER      NOT NULL,
+      assignee_id       INTEGER      NOT NULL,
+      progress_percent  INTEGER      NOT NULL DEFAULT 0,
+      completion_note   TEXT         NOT NULL DEFAULT '',
+      completed_at      TIMESTAMPTZ,
+      source            TEXT         NOT NULL DEFAULT 'USER',
+      created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+      updated_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_records_assignee ON task_records (assignee_id);
+    CREATE INDEX IF NOT EXISTS idx_task_records_due      ON task_records (due_date);
+    CREATE SEQUENCE IF NOT EXISTS task_records_id_seq START 1000;
 
     -- digest_runs — idempotency log for the scheduler. Each scheduler
     -- tick INSERTs (job_name, run_date) ON CONFLICT DO NOTHING; if the
@@ -309,6 +430,39 @@ async function ensureSchema(): Promise<void> {
       END IF;
       RAISE NOTICE '[db] sso_users: rebased % row(s) past collision range (next id = %)', colliding_count, next_id;
     END $$;
+  `);
+
+  // ---- Migration: durable browser records ------------------------------
+  //
+  // leave_records gained a stable numeric `id`. The leave natural key
+  // (user_source, user_id, start_date, type) is what the FE upserts on,
+  // but the FE addresses a leave record in the URL by id, so the row needs
+  // one that survives a cache clear and reads the same in every browser.
+  // The sequence starts at 1000 so these ids can never collide with the
+  // seed LEAVE[] rows (ids 1-7) the FE merges in.
+  //
+  // booking_records gained the four quantity columns (cups of tea, warm /
+  // cool water, iPads). They only ever lived in the browser's
+  // localStorage, so a booking restored from the DB came back without
+  // them.
+  await pool!.query(`
+    CREATE SEQUENCE IF NOT EXISTS leave_records_id_seq START 1000;
+
+    ALTER TABLE leave_records ADD COLUMN IF NOT EXISTS id BIGINT;
+    UPDATE leave_records SET id = nextval('leave_records_id_seq') WHERE id IS NULL;
+    ALTER TABLE leave_records ALTER COLUMN id SET DEFAULT nextval('leave_records_id_seq'::regclass);
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_leave_records_id ON leave_records (id);
+
+    -- source: 'SEED' marks a demo fixture the server wrote (see
+    -- server/src/seedRecords.ts), 'USER' a record a browser filed. The
+    -- browser uses the marker to drop its own copy of a fixture once the
+    -- database holds it, so the two do not show up as duplicates.
+    ALTER TABLE leave_records ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'USER';
+
+    ALTER TABLE booking_records ADD COLUMN IF NOT EXISTS cups_of_tea INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE booking_records ADD COLUMN IF NOT EXISTS warm_water  INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE booking_records ADD COLUMN IF NOT EXISTS cool_water  INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE booking_records ADD COLUMN IF NOT EXISTS ipads       INTEGER NOT NULL DEFAULT 0;
   `);
   console.log('[db] schema ensured');
   // Migration event — fires every boot after ensureSchema. Operators
@@ -506,13 +660,130 @@ async function seedIfEmpty(): Promise<void> {
 }
 
 export async function initDb(): Promise<void> {
-  await ensureDatabaseExists();
-  pool = new PgPool({ host: HOST, port: PORT, user: USER, password: PASSWORD, database: DATABASE, max: 5 });
-  await ensureSchema();
-  await seedIfEmpty();
+  // A missing host or role is a CONFIGURATION error: no amount of retrying
+  // will fix it, so the container refuses to start with an explicit message.
+  if (!HOST) {
+    throw new Error(
+      'DB_HOST is not set. Point it at the PostgreSQL server for this deployment, ' +
+      'e.g. -e DB_HOST=db.internal.example.com (or 127.0.0.1 when PostgreSQL runs ' +
+      'on the same host). See SOW Section 5.2 and RUNBOOK Section 4.'
+    );
+  }
+  if (!USER) {
+    throw new Error(
+      'DB_USER is not set. Use the dedicated application role, e.g. -e DB_USER=intranet_app ' +
+      '(create it with CREATE ROLE intranet_app LOGIN PASSWORD ...).'
+    );
+  }
+
+  // The pool is created before the first connection attempt so that a
+  // database outage does not leave the process without a pool: queries then
+  // fail with a normal connection error, /health/ready reports 503, and the
+  // background retry below brings the app up as soon as the database is back.
+  pool = new PgPool({
+    host: HOST, port: PORT, user: USER, password: PASSWORD, database: DATABASE,
+    max: 5,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS
+  });
+
+  // Creating the database is best-effort: a deployment usually points at a
+  // database the customer has already created, and the dedicated
+  // application role often has no rights over the `postgres` maintenance
+  // database. If we cannot check, we still try the schema directly.
+  try {
+    await ensureDatabaseExists();
+  } catch (e) {
+    console.warn('[db] could not verify that the database exists (continuing):', (e as Error).message);
+  }
+
+  try {
+    await ensureSchema();
+    await seedIfEmpty();
+    await runBootSyncs();
+    dbReady = true;
+    console.log(`[db] connected to "${DATABASE}" at ${HOST}:${PORT} as "${USER}"`);
+  } catch (e) {
+    dbReady = false;
+    console.error(
+      `[db] could not reach PostgreSQL at ${HOST}:${PORT} — starting in degraded mode: ${(e as Error).message}`
+    );
+    console.error('[db] /health will answer, /health/ready will report 503, and the app reconnects automatically');
+    startDbRetry();
+  }
+}
+
+/** Write the bundle fixtures (accounts, bookings, leave, tasks) into the
+ *  database so they are shared between browsers. Runs after the schema is
+ *  in place and again whenever the database comes back from an outage.
+ *
+ *  Every step is best-effort: a failure here must not stop the server
+ *  from serving the API — the browser falls back to its own copy. */
+async function runBootSyncs(): Promise<void> {
+  // The seed accounts are written into the database as well, so an
+  // admin's edit to a user (a new team, a disabled account) and an
+  // admin-created account are visible in every browser — the /login
+  // picker included.
+  try {
+    const { syncSeedUsers } = await import('./seedUsers.ts');
+    const sync = await syncSeedUsers(pool!);
+    console.log(`[db] seed accounts synced — ${sync.inserted} inserted / ${sync.skipped} already present`);
+  } catch (e) {
+    console.warn('[db] seed account sync failed (continuing):', (e as Error).message);
+  }
+  // The demo bookings + leave + tasks are written into the database as
+  // well, so they are shared: a record filed in one browser is visible
+  // in every other one, and clearing the browser cache does not lose it.
+  try {
+    const { syncSeedRecords } = await import('./seedRecords.ts');
+    const sync = await syncSeedRecords(pool!);
+    console.log(
+      `[db] demo records synced — bookings: ${sync.bookingsInserted} inserted / ${sync.bookingsRefreshed} refreshed, ` +
+      `leave: ${sync.leaveInserted} inserted / ${sync.leaveRefreshed} refreshed, ` +
+      `tasks: ${sync.tasksInserted} inserted / ${sync.tasksRefreshed} refreshed`
+    );
+  } catch (e) {
+    console.warn('[db] demo record sync failed (continuing):', (e as Error).message);
+  }
+}
+
+/** Retry the schema + seed until the database answers. Runs only while the
+ *  database is unreachable; stops as soon as it succeeds. */
+function startDbRetry(): void {
+  const attempt = async () => {
+    if (dbReady) return;
+    try {
+      try {
+        await ensureDatabaseExists();
+      } catch (e) {
+        console.warn('[db] could not verify that the database exists (continuing):', (e as Error).message);
+      }
+      await ensureSchema();
+      await seedIfEmpty();
+      await runBootSyncs();
+      dbReady = true;
+      console.log(`[db] reconnected to "${DATABASE}" at ${HOST}:${PORT} — schema and seed are in place`);
+    } catch (e) {
+      // Keep trying. The interval is short enough that the app recovers
+      // within seconds of the database coming back.
+      setTimeout(attempt, RECONNECT_INTERVAL_MS).unref?.();
+    }
+  };
+  setTimeout(attempt, RECONNECT_INTERVAL_MS).unref?.();
+}
+
+/** Is the database currently usable (schema in place)? */
+export function isDbReady(): boolean {
+  return dbReady;
 }
 
 export function getPool(): pg.Pool {
   if (!pool) throw new Error('DB pool not initialised — call initDb() first');
   return pool;
+}
+
+/** The database name this deployment talks to (DB_NAME). Used by the
+ *  backup module to label a dump and by the admin UI to show which
+ *  database a restore would overwrite. */
+export function databaseName(): string {
+  return DATABASE;
 }

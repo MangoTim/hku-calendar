@@ -16,6 +16,8 @@ export interface SsoConfigView {
   authorityUrl: string;
   clientId: string;
   clientSecretMasked: string;
+  /** True when a client secret is stored (sealed at rest on the server). */
+  clientSecretStored: boolean;
   lastTestedAt: string | null;
   lastTestResult: 'GOOD' | 'FAIL' | null;
   lastTestSteps: string[] | null;

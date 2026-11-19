@@ -225,6 +225,8 @@ export function AdminSso() {
               <div className="text-muted text-sm" style={{ marginTop: 4 }}>
                 Type a new value to overwrite. Leave blank to keep the existing secret stored in
                 <code> sso_config</code>. The placeholder shows the last 4 chars of the stored value.
+                The secret is sealed with AES-256-GCM on the server before it is written — it is never
+                stored in plain text, and never sent to the browser.
               </div>
             </div>
           </div>

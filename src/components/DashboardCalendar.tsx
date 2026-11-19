@@ -17,6 +17,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useUsers } from '../contexts/UsersContext';
 import { useHoliday } from '../contexts/HolidayContext';
 import type { Booking, Leave as LeaveRecord, Task as TaskRecord } from '../lib/types';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 interface DayEntry {
   bookings: Booking[];
@@ -28,6 +29,7 @@ type Scope = 'all' | 'my';
 const HEAD: ReadonlyArray<string> = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 export function DashboardCalendar() {
+  useRecordsRev();
   const { session } = useAuth();
   const { holidayName } = useHoliday();
   const today = todayISO();

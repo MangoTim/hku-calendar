@@ -8,8 +8,10 @@ import { useUsers } from '../contexts/UsersContext';
 import { useHoliday } from '../contexts/HolidayContext';
 import { Leave } from '../lib/leave';
 import { fmt, escapeHtml } from '../lib/app';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 export function LeaveDetail() {
+  useRecordsRev();
   const { id } = useParams<{ id: string }>();
   const [params] = useSearchParams();
   const { user, ROLE } = useAuth();

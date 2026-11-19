@@ -7,13 +7,17 @@ import { Tasks } from '../lib/tasks';
 import { Bookings } from '../lib/bookings';
 import { Leave } from '../lib/leave';
 import { Announcements } from '../lib/announcements';
-import { Settings } from '../lib/settings';
 import { AuditEvents, SystemLogs, apiHealth } from '../lib/audit';
 import { Db, type ConnectionResult } from '../lib/api/db';
+import { BackupScheduleApi } from '../lib/backup';
+import type { BackupSchedule } from '../lib/types';
+import { fmt } from '../lib/app';
 import { SSO_CONFIG } from '../lib/data';
 import { useUsers } from '../contexts/UsersContext';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 export function AdminHome() {
+  useRecordsRev();
   const { users } = useUsers();
   const totalRooms = Rooms.all().length;
   const activeRooms = Rooms.active().length;
@@ -28,12 +32,15 @@ export function AdminHome() {
   const [logCount, setLogCount] = useState<number>(0);
   const [apiStatus, setApiStatus] = useState<{ ok: boolean; detail: string } | null>(null);
   const [conn, setConn] = useState<ConnectionResult | null>(null);
+  // undefined = still loading, null = the API could not be reached.
+  const [sched, setSched] = useState<BackupSchedule | null | undefined>(undefined);
 
   useEffect(() => {
     apiHealth().then(setApiStatus);
     Promise.all([AuditEvents.all().catch(() => []), SystemLogs.all().catch(() => [])])
       .then(([a, l]) => { setAuditCount(a.length); setLogCount(l.length); });
     Db.connection().then(setConn).catch(() => setConn(null));
+    BackupScheduleApi.get().then(setSched).catch(() => setSched(null));
   }, []);
 
   return (
@@ -81,12 +88,12 @@ export function AdminHome() {
         <table className="table">
           <tbody>
             <tr>
-              <th>Audit API (8092)</th>
+              <th>API server</th>
               <td>
                 {apiStatus === null
                   ? <span className="text-muted text-sm">checking…</span>
                   : apiStatus.ok
-                    ? <><span className="badge badge--success">ONLINE</span> <code>postgresql://postgres@192.168.147.103/engg_intranet</code></>
+                    ? <><span className="badge badge--success">ONLINE</span> <code>postgresql://{conn?.username ?? 'postgres'}@{conn?.host ?? 'localhost'}:{conn?.port ?? 5432}/{conn?.databaseName ?? 'engg_intranet'}</code> <span className="text-muted text-sm">(readiness probe <code>/health/ready</code>)</span></>
                     : <><span className="badge badge--danger">OFFLINE</span> {apiStatus.detail} <span className="text-muted text-sm">(run <code>cd server && bun run src/index.ts</code>)</span></>}
               </td>
             </tr>
@@ -103,7 +110,27 @@ export function AdminHome() {
                         <Link to="/admin/database">Open database inspector →</Link></>}
               </td>
             </tr>
-            <tr><th>Backup</th><td>{(() => { const b = Settings.backupConfig(); return b.enabled ? `${b.frequency} @ ${b.hourOfDay}:00` : 'Disabled'; })()} — last: {Settings.backupConfig().lastBackupAt || 'never'}</td></tr>
+            <tr>
+              <th>Backup</th>
+              <td>
+                {sched === undefined
+                  ? <span className="text-muted text-sm">checking…</span>
+                  : sched === null
+                    ? <span className="text-muted text-sm">schedule unavailable — is <code>:8092</code> running?</span>
+                    : !sched.enabled
+                      ? <><span className="badge badge--danger">DISABLED</span> no scheduled database dump</>
+                      : (
+                        <>
+                          <span className="badge badge--success">SCHEDULED</span>{' '}
+                          {sched.frequency.toLowerCase()} at {sched.hourOfDay}:00 ({sched.timezone})
+                          {sched.nextRunAt && <> · next: {fmt.dateTime(sched.nextRunAt)}</>}
+                        </>
+                      )}
+                {sched?.lastRunAt && (
+                  <span className="text-muted text-sm"> · last: {fmt.dateTime(sched.lastRunAt)}</span>
+                )}
+              </td>
+            </tr>
           </tbody>
         </table>
       </section>

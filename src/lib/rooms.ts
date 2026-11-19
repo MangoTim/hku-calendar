@@ -1,6 +1,7 @@
 // Rooms module — CRUD with LS persistence. ADMIN-only edits.
 import type { Room } from './types';
 import { ROOMS } from './data';
+import { emitAudit } from './audit';
 
 const LS_KEY = 'engg_user_rooms';
 
@@ -57,6 +58,12 @@ export const Rooms = {
     };
     list.push(full);
     persistUser(list);
+    emitAudit({
+      actionType: 'ROOM_CREATE',
+      resourceType: 'room',
+      resourceId: full.id,
+      summary: `created room "${full.name}" (${full.building}, ${full.maxSeats} seats)`
+    });
     return full;
   },
 
@@ -71,6 +78,12 @@ export const Rooms = {
     if (ui >= 0) userList[ui] = merged;
     else userList.push(merged);
     persistUser(userList);
+    emitAudit({
+      actionType: 'ROOM_UPDATE',
+      resourceType: 'room',
+      resourceId: merged.id,
+      summary: `updated room "${merged.name}" (fields=${Object.keys(patch).join(',') || 'none'})`
+    });
     return merged;
   },
 
@@ -78,8 +91,15 @@ export const Rooms = {
     const userList = mergeWithUser([], loadUser());
     const ui = userList.findIndex(r => r.id === Number(id));
     if (ui < 0) return false;
+    const before = userList[ui];
     userList.splice(ui, 1);
     persistUser(userList);
+    emitAudit({
+      actionType: 'ROOM_DELETE',
+      resourceType: 'room',
+      resourceId: before.id,
+      summary: `deleted room "${before.name}" (${before.building})`
+    });
     return true;
   }
 };

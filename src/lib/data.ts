@@ -98,7 +98,10 @@ export const USERS: User[] = [
   { id: 18, username: 'gen2',     displayName: 'Lisa Wong',        team: 'General Staff', title: 'Executive Officer', role: 'USER',          source: 'LOCAL', enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'lisa.wong@example.com.hk' },
   { id: 19, username: 'gen3',     displayName: 'Eric Lam',         team: 'General Staff', title: 'Executive Officer', role: 'USER',          source: 'LOCAL', enabled: true, morningTeamDigestEnabled: false, mondayTwoWeekLeaveReportEnabled: false, email: 'eric.lam@example.com.hk' },
   { id: 20, username: 'gen4',     displayName: 'Mandy Ho',         team: 'General Staff', title: 'Executive Officer', role: 'USER',          source: 'LOCAL', enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'mandy.ho@example.com.hk' },
-  { id: 21, username: 'gen5',     displayName: 'Kelvin Yip',       team: 'General Staff', title: 'Executive Officer', role: 'USER',          source: 'DEMO',  enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'kelvin.yip@example.com.hk' }
+  { id: 21, username: 'gen5',     displayName: 'Kelvin Yip',       team: 'General Staff', title: 'Executive Officer', role: 'USER',          source: 'DEMO',  enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'kelvin.yip@example.com.hk' },
+  { id: 22, username: 'calvin.hung', displayName: 'Calvin.hung',    team: 'Unassigned',    title: 'Administrator',      role: 'ADMIN',         source: 'LOCAL', enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'calvin.hung@example.com.hk' },
+  { id: 23, username: 'michael.chow', displayName: 'Michael.chow', team: 'Unassigned',    title: 'Administrator',      role: 'ADMIN',         source: 'LOCAL', enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'michael.chow@example.com.hk' },
+  { id: 24, username: 'mike', displayName: 'Mike', team: 'Unassigned',    title: 'Administrator',      role: 'ADMIN',         source: 'LOCAL', enabled: true, morningTeamDigestEnabled: true, mondayTwoWeekLeaveReportEnabled: false, email: 'mike@example.com.hk' }
 ];
 
 // ---------------- Rooms ----------------

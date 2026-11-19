@@ -9,8 +9,10 @@ import { useHoliday } from '../contexts/HolidayContext';
 import { Bookings } from '../lib/bookings';
 import { Rooms } from '../lib/rooms';
 import { fmt, escapeHtml } from '../lib/app';
+import { useRecordsRev } from '../contexts/RecordsContext';
 
 export function BookingDetail() {
+  useRecordsRev();
   const { id } = useParams<{ id: string }>();
   const [params] = useSearchParams();
   const nav = useNavigate();

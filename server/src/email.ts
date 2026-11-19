@@ -66,14 +66,19 @@ function transporter(): Transporter {
 
 export async function smtpConfig() {
   // IT team email: admins can override the env-baked address at runtime via
-  // /admin/support. Falls back to IT_TEAM_EMAIL env var (or the build's
-  // hardcoded default) when the DB row is empty so a fresh deploy with no
-  // prior admin edit still works.
+  // /admin/support. Falls back to the IT_TEAM_EMAIL env var when the DB row
+  // is empty.
+  //
+  // There is deliberately NO built-in address. This value ships inside the
+  // image, and a provider-side mailbox baked into a customer deployment
+  // would send the customer's booking and leave data to the wrong party.
+  // An unset address is surfaced to the admin UI as "not configured", and
+  // the IT-support send fails with an explicit message rather than
+  // silently delivering to someone else.
   const dbItTeam = await getConfigValue('IT_TEAM_EMAIL').catch(() => null);
   const itTeamEmail =
     (dbItTeam && dbItTeam.trim()) ||
-    process.env.IT_TEAM_EMAIL ||
-    'tim.wong@systex.com.hk';
+    (process.env.IT_TEAM_EMAIL || '').trim();
   return {
     host: process.env.SMTP_HOST || '127.0.0.1',
     port: Number(process.env.SMTP_PORT || 25),
@@ -103,6 +108,12 @@ export async function sendMail(msg: EmailMessage): Promise<{ messageId: string }
  *  back to a built-in default if the row is missing or empty. */
 export async function sendItSupportEmail(b: ItSupportBooking): Promise<{ messageId: string }> {
   const cfg = await smtpConfig();
+  if (!cfg.itTeamEmail) {
+    throw new Error(
+      'IT team email is not configured. Set it on Admin → IT support, or pass ' +
+      'IT_TEAM_EMAIL to the container, before sending an IT-support request.'
+    );
+  }
   const tmpl = await loadTemplate('IT_SUPPORT', b);
   const subject = renderTemplate(tmpl.subject, {
     ref: b.ref, date: b.date, startTime: b.startTime, endTime: b.endTime, room: b.room

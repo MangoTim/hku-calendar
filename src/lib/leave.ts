@@ -1,10 +1,15 @@
 // Leave module — port of static /assets/js/leave.js
 // Types · validation · ICS · date spans · holiday block · 2-week report
+//
+// Persistence: the database is the durable copy (see api/leave.ts), the
+// browser's localStorage is a cache of it. `mergeServer()` folds the rows
+// read back from the database into that cache; every write goes to both.
 import type { Leave as LeaveRecord, LeaveType } from './types';
 import { LEAVE, USERS } from './data';
 import { localISO, todayISO, isPast, fmt } from './app';
 import { Bookings } from './bookings';
 import { LeaveMirror } from './api/leave';
+import { notifyRecordsChanged } from './recordsEvent';
 
 const LS_KEY = 'engg_user_leave';
 
@@ -31,13 +36,33 @@ function persistUserLeave(list: LeaveRecord[]): void {
   try { localStorage.setItem(LS_KEY, JSON.stringify(list)); } catch { /* ignore */ }
 }
 
-// Last-wins dedup by id (so user updates persist and stale duplicates coalesce)
+/** A leave record's identity is (user, first day, type) — the same
+ *  natural key the server upserts on. The numeric id the FE addresses it
+ *  by is assigned by the server and can change (a browser that created
+ *  the record while the API was down gets the server's id on the next
+ *  sync), so the merge keys on the natural key, not the id. */
+function leaveKey(l: Pick<LeaveRecord, 'userId' | 'startDate' | 'type'>): string {
+  return `${l.userId}|${l.startDate}|${l.type}`;
+}
+
+// Last-wins dedup by the natural key (so user updates persist and stale
+// duplicates coalesce)
 function mergeWithUser(seedArr: LeaveRecord[], userArr: LeaveRecord[]): LeaveRecord[] {
-  const byId = new Map<number, LeaveRecord>();
-  for (const item of userArr) byId.set(item.id, item);
-  const userDedupe = Array.from(byId.values());
-  const userIdSet = new Set(userDedupe.map(x => x.id));
-  const seedOnly = seedArr.filter(x => !userIdSet.has(x.id));
+  const byKey = new Map<string, LeaveRecord>();
+  for (const item of userArr) byKey.set(leaveKey(item), item);
+  const userDedupe = Array.from(byKey.values());
+  const userKeys = new Set(userDedupe.map(leaveKey));
+  // A fixture the database already holds (source 'SEED') replaces the
+  // browser's own copy of it. The two carry different dates — the
+  // browser dates its copy relative to today, the database dates its
+  // copy relative to the day the server last synced — so they are
+  // matched on (user, type) rather than on the natural key.
+  const seedInDb = new Set(
+    userDedupe.filter(l => l.source === 'SEED').map(l => `${l.userId}|${l.type}`)
+  );
+  const seedOnly = seedArr.filter(x =>
+    !userKeys.has(leaveKey(x)) && !seedInDb.has(`${x.userId}|${x.type}`)
+  );
   return [...seedOnly, ...userDedupe];
 }
 
@@ -60,27 +85,67 @@ export const Leave = {
     return this.all().reduce((acc, l) => Math.max(acc, l.id || 0), 0) + 1;
   },
 
-  create(input: Omit<LeaveRecord, 'id' | 'status' | 'createdAt'>): LeaveRecord {
-    const list = loadUserLeave();
-    const id = this.nextId();
-    const full: LeaveRecord = {
-      ...input,
-      id,
-      status: 'APPROVED',  // demo: auto-approved on submit
-      createdAt: new Date().toISOString()
-    };
-    list.push(full);
-    persistUserLeave(list);
-    void LeaveMirror.upsert({
-      userId: full.userId,
-      type: full.type,
-      startDate: full.startDate,
-      endDate: full.endDate,
-      note: full.note,
+  create(input: Omit<LeaveRecord, 'id' | 'status' | 'createdAt'>): Promise<LeaveRecord> {
+    // The server owns the id (leave_records.id): it is the same number in
+    // every browser, and it survives a cache clear. The write is awaited
+    // so the record we hand back is the one the database holds.
+    return LeaveMirror.upsert({
+      userId: input.userId,
+      type: input.type,
+      startDate: input.startDate,
+      endDate: input.endDate,
+      note: input.note,
       status: 'APPROVED'
+    }).then(serverId => {
+      const full: LeaveRecord = {
+        ...input,
+        id: serverId ?? this.nextId(),
+        status: 'APPROVED',  // demo: auto-approved on submit
+        createdAt: new Date().toISOString()
+      };
+      this.writeThrough(full);
+      return full;
     });
-    return full;
   },
+
+  /** Write a record into the browser cache and announce the change. */
+  writeThrough(rec: LeaveRecord): void {
+    const userList = mergeWithUser([], loadUserLeave());
+    const i = userList.findIndex(l => leaveKey(l) === leaveKey(rec));
+    if (i >= 0) userList[i] = rec;
+    else userList.push(rec);
+    persistUserLeave(userList);
+    notifyRecordsChanged();
+  },
+
+  /** Fold the rows read back from the database into the browser cache.
+   *  The server copy wins for a record it knows about; a record the
+   *  server has never seen (its write never made it up) is pushed back
+   *  up, so a failed request does not lose it. */
+  mergeServer(rows: LeaveRecord[]): void {
+    const byKey = new Map<string, LeaveRecord>();
+    for (const l of loadUserLeave()) byKey.set(leaveKey(l), l);
+    const serverKeys = new Set<string>();
+    for (const row of rows) {
+      serverKeys.add(leaveKey(row));
+      byKey.set(leaveKey(row), row);
+    }
+    for (const [key, l] of byKey) {
+      if (!serverKeys.has(key)) {
+        void LeaveMirror.upsert({
+          userId: l.userId,
+          type: l.type,
+          startDate: l.startDate,
+          endDate: l.endDate,
+          note: l.note,
+          status: l.status === 'CANCELLED' ? 'CANCELLED' : 'APPROVED'
+        });
+      }
+    }
+    persistUserLeave(Array.from(byKey.values()));
+    notifyRecordsChanged();
+  },
+
   update(id: number | string, patch: Partial<LeaveRecord>): LeaveRecord | null {
     const all2 = this.all();
     const i = all2.findIndex(l => l.id === Number(id));
@@ -96,6 +161,18 @@ export const Leave = {
       userList.push(updated);
     }
     persistUserLeave(userList);
+    notifyRecordsChanged();
+    // Moving the start date or the type changes the record's natural key,
+    // so the old row has to go — otherwise the database keeps both and
+    // the old one comes back on the next load.
+    if (leaveKey(target) !== leaveKey(updated)) {
+      void LeaveMirror.cancel({
+        userId: target.userId,
+        type: target.type,
+        startDate: target.startDate,
+        purge: true
+      });
+    }
     const s = updated.status === 'CANCELLED' ? 'CANCELLED' : 'APPROVED';
     void LeaveMirror.upsert({
       userId: updated.userId,

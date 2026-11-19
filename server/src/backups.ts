@@ -5,7 +5,12 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
-const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
+/** The root of the backup volume. The PostgreSQL dumps live in its `db/`
+ *  subdirectory (see dbBackup.ts), so the two kinds of file — and their
+ *  separate retention passes — never collide. */
+const BACKUPS_DIR = path.resolve(
+  process.env.BACKUP_DIR || path.join(process.cwd(), 'backups')
+);
 
 export interface BackupSnapshot {
   version: 1;
@@ -130,20 +135,33 @@ export async function deleteBackup(id: string): Promise<boolean> {
 /**
  * Keep only the newest `retention` snapshots. Called after every save with the
  * caller-configured retention count.
+ *
+ * Only files that actually ARE localStorage snapshots are considered. The
+ * backup root also holds the PostgreSQL dumps (in `db/`), and those have
+ * their own retention pass — this one must never delete them.
  */
 export async function pruneOldBackups(retention: number): Promise<number> {
   await ensureDir();
   const keep = Math.max(1, retention);
-  const entries = (await fs.readdir(BACKUPS_DIR))
+  const candidates = (await fs.readdir(BACKUPS_DIR))
     .filter(f => f.endsWith('.json'))
     .map(f => ({ file: f, full: path.join(BACKUPS_DIR, f) }));
-  // Read mtime for each and keep newest `keep`, delete the rest.
-  const stats = await Promise.all(entries.map(async e => {
+
+  const stats = await Promise.all(candidates.map(async e => {
     const s = await fs.stat(e.full);
-    return { ...e, mtime: s.mtimeMs };
+    // Identify the file by its content, not by its name: a PostgreSQL dump
+    // has no `keys` and must be left alone.
+    let isSnapshot = false;
+    try {
+      const parsed = JSON.parse(await fs.readFile(e.full, 'utf8'));
+      isSnapshot = parsed?.app === 'hk-engg-intranet' && parsed?.keys !== undefined;
+    } catch { /* unreadable or not JSON — leave it alone */ }
+    return { ...e, mtime: s.mtimeMs, isSnapshot };
   }));
-  stats.sort((a, b) => b.mtime - a.mtime);
-  const toDelete = stats.slice(keep);
+
+  const snapshots = stats.filter(s => s.isSnapshot);
+  snapshots.sort((a, b) => b.mtime - a.mtime);
+  const toDelete = snapshots.slice(keep);
   for (const e of toDelete) {
     try { await fs.unlink(e.full); } catch { /* swallow */ }
   }

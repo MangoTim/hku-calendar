@@ -1,13 +1,25 @@
-// Admin backup — schedule (frequency/hour/day/cron/retention) + Run now / Restore.
-// Real wiring (Phase 9): Run now POSTs a snapshot of the browser's localStorage
-// override keys to :8092/api/backups. Restore GETs a snapshot, writes every
-// captured LS key back, then reloads so all modules re-read from LS.
+// Admin backup — two halves, deliberately kept apart:
+//
+//   1. Browser localStorage snapshot — captured here, in the browser, and
+//      pushed to :8092. The data only exists in this browser, so it can
+//      only be captured by a person clicking "Run now".
+//   2. PostgreSQL dump — the data lives on the API server, so the server
+//      can take it on a schedule with no browser open. The schedule is
+//      server-side (/api/backup-config) and is executed by the scheduler
+//      in server/src/scheduler.ts.
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/AppShell';
 import { Settings } from '../lib/settings';
-import { Backup, labelForLsKey, BACKUP_LS_KEYS } from '../lib/backup';
-import type { BackupMeta, BackupSnapshot } from '../lib/types';
+import {
+  Backup,
+  DbBackup,
+  BackupScheduleApi,
+  labelForLsKey,
+  labelForDbTable,
+  BACKUP_LS_KEYS
+} from '../lib/backup';
+import type { BackupMeta, BackupSnapshot, BackupSchedule, DbBackupMeta } from '../lib/types';
 import { fmt, escapeHtml } from '../lib/app';
 
 const FREQUENCIES = [
@@ -28,21 +40,58 @@ const WEEKDAY = [
   { value: 6, label: 'Saturday' }
 ];
 
+/** Mirrors the server's seeded defaults (server/src/backupSchedule.ts). */
+const FALLBACK_SCHEDULE: BackupSchedule = {
+  enabled: true,
+  frequency: 'DAILY',
+  hourOfDay: 2,
+  dayOfWeek: 1,
+  dayOfMonth: 1,
+  customCron: '',
+  retentionCount: 7,
+  timezone: 'Asia/Hong_Kong',
+  lastRunAt: null,
+  lastRunResult: null,
+  nextRunAt: null
+};
+
 function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+/** "daily at 02:00", "weekly on Monday at 03:00", "on cron 0 6/2 ...". */
+function describeSchedule(s: BackupSchedule): string {
+  if (!s.enabled) return 'disabled';
+  switch (s.frequency) {
+    case 'CUSTOM':
+      return `on cron \`${s.customCron || '(no expression)'}\``;
+    case 'HOURLY':
+      return 'hourly, on the hour';
+    case 'WEEKLY':
+      return `weekly on ${WEEKDAY.find(d => d.value === s.dayOfWeek)?.label ?? '?'} at ${s.hourOfDay}:00`;
+    case 'MONTHLY':
+      return `monthly on day ${s.dayOfMonth} at ${s.hourOfDay}:00`;
+    default:
+      return `daily at ${s.hourOfDay}:00`;
+  }
+}
+
 export function AdminBackup() {
-  const initial = Settings.backupConfig();
-  const [form, setForm] = useState(initial);
+  // The localStorage snapshot's own last-run metadata lives in the
+  // browser (it describes a browser action); the schedule below is
+  // server-side.
+  const lsConfig = Settings.backupConfig();
+  const [form, setForm] = useState<BackupSchedule>(FALLBACK_SCHEDULE);
   const [saved, setSaved] = useState(false);
   const [running, setRunning] = useState(false);
+  const [schedErr, setSchedErr] = useState<string | null>(null);
+  const [schedLoading, setSchedLoading] = useState(true);
   // Manual re-render trigger: setRev() bumps state after backup mutations so the
-// list re-fetches. The value itself is never read, so we skip-bind to satisfy
-// the noUnusedLocals flag under `tsc -b`.
-const [, setRev] = useState(0);
+  // list re-fetches. The value itself is never read, so we skip-bind to satisfy
+  // the noUnusedLocals flag under `tsc -b`.
+  const [, setRev] = useState(0);
 
   // Live list of backups from the server.
   const [backups, setBackups] = useState<BackupMeta[]>([]);
@@ -63,25 +112,51 @@ const [, setRev] = useState(0);
     }
   };
 
-  useEffect(() => { void refreshList(); }, []);
-
-  const onChange = (patch: Partial<typeof form>) => setForm({ ...form, ...patch });
-
-  const onSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (form.frequency === 'WEEKLY' && (form.dayOfWeek < 0 || form.dayOfWeek > 6)) {
-      alert('Pick a weekday for weekly backups.'); return;
+  const refreshSchedule = async () => {
+    setSchedLoading(true);
+    try {
+      setForm(await BackupScheduleApi.get());
+      setSchedErr(null);
+    } catch (e) {
+      setSchedErr((e as Error).message);
+    } finally {
+      setSchedLoading(false);
     }
+  };
+
+  useEffect(() => {
+    void refreshList();
+    void refreshSchedule();
+  }, []);
+
+  const onChange = (patch: Partial<BackupSchedule>) => setForm({ ...form, ...patch });
+
+  const onSave = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (form.frequency === 'CUSTOM' && !form.customCron.trim()) {
       alert('Custom cron expression is required when frequency is CUSTOM.'); return;
     }
     if (form.hourOfDay < 0 || form.hourOfDay > 23) {
       alert('Hour must be 0–23.'); return;
     }
-    Settings.setBackupConfig(form);
-    setSaved(true);
-    setRev(v => v + 1);
-    setTimeout(() => setSaved(false), 1500);
+    try {
+      const savedSchedule = await BackupScheduleApi.save({
+        enabled: form.enabled,
+        frequency: form.frequency,
+        hourOfDay: form.hourOfDay,
+        dayOfWeek: form.dayOfWeek,
+        dayOfMonth: form.dayOfMonth,
+        customCron: form.customCron,
+        retentionCount: form.retentionCount,
+        timezone: form.timezone
+      });
+      setForm(savedSchedule);
+      setSaved(true);
+      setRev(v => v + 1);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (e) {
+      alert(`Could not save the schedule: ${(e as Error).message}`);
+    }
   };
 
   const onRunNow = async () => {
@@ -103,7 +178,6 @@ const [, setRev] = useState(0);
         lastBackupAt: new Date().toISOString(),
         lastBackupResult: `OK (${fmtSize(meta.sizeBytes)} · ${keyCount} keys)`
       });
-      setForm(Settings.backupConfig());
       setRev(v => v + 1);
       await refreshList();
     } catch (e) {
@@ -149,12 +223,96 @@ const [, setRev] = useState(0);
     }
   };
 
-  const onReset = () => {
-    if (!confirm('Reset backup settings back to seed defaults?')) return;
-    Settings.resetBackup();
-    const fresh = Settings.backupConfig();
-    setForm(fresh);
-    setRev(v => v + 1);
+  // ----- Server-side PostgreSQL dumps -----
+  const [dbBackups, setDbBackups] = useState<DbBackupMeta[]>([]);
+  const [dbBackupsErr, setDbBackupsErr] = useState<string | null>(null);
+  const [dbBackupsLoading, setDbBackupsLoading] = useState(true);
+  const [dbDumping, setDbDumping] = useState(false);
+  const [dbBusyId, setDbBusyId] = useState<string | null>(null);
+
+  const refreshDbList = async () => {
+    setDbBackupsLoading(true);
+    try {
+      setDbBackups(await DbBackup.list());
+      setDbBackupsErr(null);
+    } catch (e) {
+      setDbBackupsErr((e as Error).message);
+    } finally {
+      setDbBackupsLoading(false);
+    }
+  };
+
+  useEffect(() => { void refreshDbList(); }, []);
+
+  const onDbDump = async () => {
+    setDbDumping(true);
+    try {
+      const meta = await DbBackup.create();
+      await refreshDbList();
+      await refreshSchedule();
+      alert(
+        `PostgreSQL dump written.\n\n` +
+        `${meta.sizeBytes} bytes · ${Object.values(meta.counts).reduce((a, b) => a + b, 0)} rows\n` +
+        `Stored as ${meta.id}.json on the server.`
+      );
+    } catch (e) {
+      alert(`Database dump failed: ${(e as Error).message}`);
+    } finally {
+      setDbDumping(false);
+    }
+  };
+
+  const onDbRestore = async (meta: DbBackupMeta) => {
+    const rows = Object.values(meta.counts).reduce((a, b) => a + b, 0);
+    const proceed = confirm(
+      `Restore the PostgreSQL dump from ${fmt.dateTime(meta.createdAt)}?\n\n` +
+      `This OVERWRITES the live contents of every table in the dump (${rows} rows) — ` +
+      `audit trail, system log, SSO allowlist, holidays, email templates, leave and booking mirrors.\n\n` +
+      `The SSO client configuration is left untouched.\n\n` +
+      `This cannot be undone. Continue?`
+    );
+    if (!proceed) return;
+    setDbBusyId(meta.id);
+    try {
+      const r = await DbBackup.restore(meta.id);
+      alert(`Restored ${r.totalRows} rows. Reloading…`);
+      window.location.reload();
+    } catch (e) {
+      alert(`Database restore failed: ${(e as Error).message}`);
+      setDbBusyId(null);
+    }
+  };
+
+  const onDbDelete = async (meta: DbBackupMeta) => {
+    if (!confirm('Delete this PostgreSQL dump from the server? The live database is not affected.')) return;
+    setDbBusyId(meta.id);
+    try {
+      await DbBackup.remove(meta.id);
+      await refreshDbList();
+    } catch (e) {
+      alert(`Delete failed: ${(e as Error).message}`);
+    } finally {
+      setDbBusyId(null);
+    }
+  };
+
+  const onReset = async () => {
+    if (!confirm('Reset the schedule back to the server defaults?')) return;
+    try {
+      setForm(await BackupScheduleApi.save({
+        enabled: FALLBACK_SCHEDULE.enabled,
+        frequency: FALLBACK_SCHEDULE.frequency,
+        hourOfDay: FALLBACK_SCHEDULE.hourOfDay,
+        dayOfWeek: FALLBACK_SCHEDULE.dayOfWeek,
+        dayOfMonth: FALLBACK_SCHEDULE.dayOfMonth,
+        customCron: FALLBACK_SCHEDULE.customCron,
+        retentionCount: FALLBACK_SCHEDULE.retentionCount,
+        timezone: FALLBACK_SCHEDULE.timezone
+      }));
+      setRev(v => v + 1);
+    } catch (e) {
+      alert(`Could not reset the schedule: ${(e as Error).message}`);
+    }
   };
 
   // Summary of what a backup will (or did) capture.
@@ -166,7 +324,7 @@ const [, setRev] = useState(0);
         <div>
           <h1>Backup</h1>
           <div className="page-header__sub">
-            Snapshot of browser localStorage overrides · stored as JSON on the API server (:8092)
+            Browser localStorage snapshot + scheduled PostgreSQL dump · stored as JSON on the API server (:8092)
           </div>
         </div>
         <div className="page-header__actions">
@@ -174,13 +332,13 @@ const [, setRev] = useState(0);
         </div>
       </div>
 
-      {form.lastBackupAt && (
+      {lsConfig.lastBackupAt && (
         <div
-          className={`alert ${form.lastBackupResult.startsWith('OK') ? 'alert--success' : 'alert--warning'}`}
+          className={`alert ${lsConfig.lastBackupResult.startsWith('OK') ? 'alert--success' : 'alert--warning'}`}
           role="status"
         >
-          <strong>Last backup:</strong> {escapeHtml(form.lastBackupResult)} ·{' '}
-          <span className="text-muted text-sm">{fmt.dateTime(form.lastBackupAt)}</span>
+          <strong>Last localStorage snapshot:</strong> {escapeHtml(lsConfig.lastBackupResult)} ·{' '}
+          <span className="text-muted text-sm">{fmt.dateTime(lsConfig.lastBackupAt)}</span>
         </div>
       )}
 
@@ -296,8 +454,117 @@ const [, setRev] = useState(0);
         </div>
       </section>
 
-      {/* ---- Schedule form ---- */}
+      {/* ---- Server-side PostgreSQL dumps ---- */}
+      <section className="card" style={{ marginTop: 'var(--space-4)', padding: 0 }} aria-label="PostgreSQL dumps">
+        <div className="card__head" style={{ padding: 'var(--space-3) var(--space-4) 0' }}>
+          <h2 style={{ margin: 0 }}>Database dumps (PostgreSQL)</h2>
+          <div className="btn-row">
+            <button className="btn btn--sm" onClick={() => void refreshDbList()} disabled={dbBackupsLoading}>
+              ↻ Refresh
+            </button>
+            <button className="btn btn--primary btn--sm" onClick={() => void onDbDump()} disabled={dbDumping}>
+              {dbDumping ? '⏳ Dumping…' : '⤓ Dump now'}
+            </button>
+          </div>
+        </div>
+
+        <p className="text-muted text-sm" style={{ margin: 'var(--space-2) var(--space-4) 0' }}>
+          A logical dump of the tables the API server owns — audit trail, system log, SSO
+          allowlist, holidays, email templates and the leave/booking mirrors. Written as JSON
+          under <code>server/backups/db/</code> so it can be copied off the host. The Entra
+          client configuration (<code>sso_config</code>) is intentionally excluded.
+        </p>
+
+        {dbBackupsErr && (
+          <div className="alert alert--danger" role="alert" style={{ margin: 'var(--space-3) var(--space-4) 0' }}>
+            ⚠️ Failed to reach the database backup API: {escapeHtml(dbBackupsErr)}. Is <code>:8092</code> running?
+          </div>
+        )}
+
+        <div className="table-wrap" style={{ marginTop: 'var(--space-3)' }}>
+          <table className="table" aria-label="PostgreSQL dumps">
+            <thead>
+              <tr>
+                <th>Created</th>
+                <th>Size</th>
+                <th>Tables</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {!dbBackupsLoading && dbBackups.length === 0 && !dbBackupsErr && (
+                <tr><td colSpan={4} className="empty" style={{ border: 'none' }}>
+                  No database dumps yet — hit Dump now to create one.
+                </td></tr>
+              )}
+              {dbBackups.map(meta => {
+                const nonEmpty = Object.entries(meta.counts).filter(([, n]) => n > 0);
+                const total = Object.values(meta.counts).reduce((a, b) => a + b, 0);
+                return (
+                  <tr key={meta.id}>
+                    <td>
+                      <div>{fmt.dateTime(meta.createdAt)}</div>
+                      <code className="text-muted text-sm">{escapeHtml(meta.id)}</code>
+                    </td>
+                    <td>{fmtSize(meta.sizeBytes)}</td>
+                    <td className="text-sm">
+                      {total === 0
+                        ? <span className="text-muted">empty</span>
+                        : (
+                          <details>
+                            <summary>{nonEmpty.length} table{nonEmpty.length === 1 ? '' : 's'} · {total} rows</summary>
+                            <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
+                              {nonEmpty.map(([t, n]) => (
+                                <li key={t}>
+                                  <code>{escapeHtml(labelForDbTable(t))}</code>{' '}
+                                  <span className="text-muted">({n})</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                    </td>
+                    <td className="actions">
+                      <button
+                        className="btn btn--primary btn--sm"
+                        onClick={() => void onDbRestore(meta)}
+                        disabled={dbBusyId === meta.id}
+                        title="Overwrite the live database with this dump"
+                      >
+                        {dbBusyId === meta.id ? '⏳' : '↩ Restore'}
+                      </button>{' '}
+                      <button
+                        className="btn btn--ghost btn--sm"
+                        onClick={() => void onDbDelete(meta)}
+                        disabled={dbBusyId === meta.id}
+                        style={{ color: 'var(--color-danger)' }}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* ---- Schedule form (server-owned) ---- */}
       <form className="form card" onSubmit={onSave} noValidate style={{ marginTop: 'var(--space-4)' }}>
+        <div className="card__head" style={{ padding: 0, marginBottom: 'var(--space-3)' }}>
+          <h2 style={{ margin: 0 }}>Automatic schedule</h2>
+          <span className="text-muted text-sm">
+            Runs on the API server — the PostgreSQL dump happens with no browser open.
+          </span>
+        </div>
+
+        {schedErr && (
+          <div className="alert alert--danger" role="alert">
+            ⚠️ Could not read the schedule from :8092 — {escapeHtml(schedErr)}. The values below are the last known defaults; saving will fail until the API is reachable.
+          </div>
+        )}
+
         <div className="form__row form__row--2">
           <div className="form__row">
             <label className="form__label" htmlFor="enabled">Schedule</label>
@@ -317,7 +584,7 @@ const [, setRev] = useState(0);
               id="frequency"
               className="form__select"
               value={form.frequency}
-              onChange={e => onChange({ frequency: e.target.value })}
+              onChange={e => onChange({ frequency: e.target.value as BackupSchedule['frequency'] })}
             >
               {FREQUENCIES.map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
             </select>
@@ -336,6 +603,9 @@ const [, setRev] = useState(0);
               value={form.hourOfDay}
               onChange={e => onChange({ hourOfDay: Number(e.target.value) })}
             />
+            <span className="form__hint text-muted">
+              Local time in <code>{form.timezone}</code>.
+            </span>
           </div>
           {form.frequency === 'WEEKLY' && (
             <div className="form__row">
@@ -350,6 +620,23 @@ const [, setRev] = useState(0);
               </select>
             </div>
           )}
+          {form.frequency === 'MONTHLY' && (
+            <div className="form__row">
+              <label className="form__label" htmlFor="dayOfMonth">Day of month (1–28)</label>
+              <input
+                id="dayOfMonth"
+                type="number"
+                className="form__input"
+                min={1}
+                max={28}
+                value={form.dayOfMonth}
+                onChange={e => onChange({ dayOfMonth: Number(e.target.value) })}
+              />
+              <span className="form__hint text-muted">
+                Capped at 28 so every month has the day.
+              </span>
+            </div>
+          )}
           {form.frequency === 'CUSTOM' && (
             <div className="form__row">
               <label className="form__label" htmlFor="customCron">Custom cron expression</label>
@@ -362,6 +649,9 @@ const [, setRev] = useState(0);
                 placeholder="0 */6 * * *"
                 onChange={e => onChange({ customCron: e.target.value })}
               />
+              <span className="form__hint text-muted">
+                5 fields: minute hour day-of-month month day-of-week.
+              </span>
             </div>
           )}
         </div>
@@ -383,32 +673,48 @@ const [, setRev] = useState(0);
             </span>
           </div>
           <div className="form__row">
-            <label className="form__label" htmlFor="targetDirectory">Server-side location</label>
+            <label className="form__label" htmlFor="timezone">Time zone</label>
             <input
-              id="targetDirectory"
+              id="timezone"
               type="text"
               className="form__input"
-              value={form.targetDirectory}
-              maxLength={200}
-              readOnly
-              aria-readonly="true"
+              value={form.timezone}
+              maxLength={60}
+              onChange={e => onChange({ timezone: e.target.value })}
             />
             <span className="form__hint text-muted">
-              <code>server/backups/*.json</code> — each snapshot is its own file, inspectable on disk.
+              IANA name, e.g. <code>Asia/Hong_Kong</code>. The hour above is a local time.
             </span>
           </div>
+        </div>
+
+        <div className="form__row">
+          <label className="form__label" htmlFor="targetDirectory">Server-side location</label>
+          <input
+            id="targetDirectory"
+            type="text"
+            className="form__input"
+            value="<backup root>/db/*.json"
+            readOnly
+            aria-readonly="true"
+          />
+          <span className="form__hint text-muted">
+            Each dump is its own file, inspectable on disk. The localStorage snapshots above live
+            in the backup root (<code>&lt;backup root&gt;/*.json</code>) — the two kinds keep
+            separate retention.
+          </span>
         </div>
 
         <div className="form__actions">
           <button
             type="button"
             className="btn btn--ghost"
-            onClick={onReset}
+            onClick={() => void onReset()}
             style={{ color: 'var(--color-danger)' }}
           >
             Reset to seed
           </button>
-          <button type="submit" className="btn btn--primary" disabled={saved}>
+          <button type="submit" className="btn btn--primary" disabled={saved || schedLoading}>
             {saved ? '✅ Saved' : 'Save schedule'}
           </button>
         </div>
@@ -418,20 +724,20 @@ const [, setRev] = useState(0);
         <h2>Current effective schedule</h2>
         <p>
           Backups run{' '}
-          <strong>
-            {form.enabled
-              ? form.frequency === 'CUSTOM'
-                ? `on cron \`${escapeHtml(form.customCron || '')}\``
-                : `${form.frequency.toLowerCase()} at ${form.hourOfDay}:00` +
-                  (form.frequency === 'WEEKLY'
-                    ? ` on ${WEEKDAY.find(d => d.value === form.dayOfWeek)?.label}`
-                    : '')
-              : 'disabled'}
-          </strong>
+          <strong>{describeSchedule(form)}</strong>
           , keeping the last <strong>{form.retentionCount}</strong> archives.{' '}
           <span className="text-muted text-sm">
-            (Auto-scheduling is UI-only in this demo — Run now + manual restore are wired to <code>:8092/api/backups</code>.)
+            Stored on the API server and executed by its scheduler — no browser needs to be open.
           </span>
+        </p>
+        <p className="text-sm">
+          {form.nextRunAt
+            ? <>Next run: <strong>{fmt.dateTime(form.nextRunAt)}</strong> ({form.timezone})</>
+            : <span className="text-muted">Next run: — (schedule disabled or not runnable)</span>}
+          {' · '}
+          {form.lastRunAt
+            ? <>Last run: <strong>{escapeHtml(form.lastRunResult ?? '—')}</strong> · {fmt.dateTime(form.lastRunAt)}</>
+            : <span className="text-muted">Last run: never</span>}
         </p>
 
         <details style={{ marginTop: 'var(--space-3)' }}>
@@ -440,8 +746,13 @@ const [, setRev] = useState(0);
             {keyPreview.map(label => <li key={label}><code>{escapeHtml(label)}</code></li>)}
           </ul>
           <p className="text-muted text-sm">
-            Audit events + system logs on <code>192.168.147.103/engg_intranet</code> are intentionally
-            excluded — they are append-only audit history and would be corrupted by a restore.
+            The list above is what the <em>browser</em> snapshot captures — that data lives in
+            localStorage, so it is taken on demand with <strong>Run now</strong> and cannot be
+            scheduled. Audit events + system logs in the intranet database are intentionally
+            excluded from the localStorage snapshot — they are append-only audit history and
+            would be corrupted by a restore. They are covered by the
+            <strong> Database dumps</strong> section above, which takes a consistent
+            PostgreSQL-level copy and is what the automatic schedule runs.
           </p>
         </details>
       </section>
