@@ -96,9 +96,10 @@ UAT and PROD run the same code. The difference between them is configuration
 (host, port, env file, database), not branches. Branches are for feature work
 merged into `main`; the environment gate is the `input` step, not the branch.
 
-> The repo is still the public GitHub one. When the private GitLab repo
-> exists, change `GITLAB_REPO_URL` in the `environment` block of the
-> `Jenkinsfile` and add the credential id to the git step.
+> The repo now lives on the GitLab server at `192.168.147.52`, in the group
+> `hku`, as `hku_intranet`. `GITLAB_REPO_URL` in the `environment` block of
+> the `Jenkinsfile` points at it. The project is public for now, so the git
+> step needs no credential — add one when it is made private.
 
 See `ansible/README.md` for the one-time host setup and how to run the
 playbook by hand.

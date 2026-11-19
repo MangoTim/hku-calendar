@@ -31,23 +31,23 @@
 //
 //   4. Pipeline job configuration
 //        Definition:  Pipeline script from SCM
-//        SCM:         Git | <private GitLab server> / <group> / hku-calendar.git
+//        SCM:         Git | http://192.168.147.52/hku/hku_intranet.git
 //        Branch:      */main
 //        Script Path: Jenkinsfile
 //        (The repo root IS products/Demo_hku/webpage-react/ — Containerfile and
 //         package.json sit next to this file.)
-//        TODO: the repository still lives on GitHub. The URL the Checkout
-//        stage uses is GITLAB_REPO_URL in the environment block — point that
-//        at the private GitLab server once the repo is mirrored there. A
-//        PRIVATE repo also needs a credential id on the git step; see the
-//        Checkout stage.
+//        The repository now lives on the GitLab server at 192.168.147.52, in
+//        the group hku, as hku_intranet. The URL the Checkout stage uses is
+//        GITLAB_REPO_URL in the environment block. The project is PUBLIC for
+//        now, so the clone needs no credential; the moment it is made PRIVATE
+//        the git step needs a credential id as well — see the Checkout stage.
 //
 //   4b. The ansible/ directory must be COMMITTED to the repository
 //        The deploy stages run ${WORKSPACE}/ansible/deploy.yml, so the role,
 //        the inventory and the systemd unit template have to be in the SAME
-//        repository the pipeline checks out. They are written but not tracked
-//        yet — a deploy stage fails with "inventory.ini not found" until
-//        they are committed.
+//        repository the pipeline checks out. They are committed now — the
+//        deploy stage fails with "inventory.ini not found" if they ever leave
+//        the repository again.
 //
 //   5. The agent must be the custom jenkins-with-podman image:
 //        --net=host + /run/podman/podman.sock mounted as /var/run/docker.sock
@@ -335,14 +335,16 @@ pipeline {
         PROD_PORT     = '8093'
         PROD_DB       = 'engg_intranet'
 
-        // The repository the Checkout stage clones.
+        // The repository the Checkout stage clones — the GitLab server at
+        // 192.168.147.52, group hku, project hku_intranet. The old GitHub
+        // copy (MangoTim/hku-calendar) is where the app was developed; GitLab
+        // is the home now.
         //
-        // TODO: this is still the PUBLIC GitHub repo. The project moves to a
-        //       PRIVATE GitLab repo — point this at the GitLab URL once it is
-        //       mirrored there, and add the credential id to the git step
-        //       (see the Checkout stage). Nothing else in the pipeline has to
-        //       change: the repo is the only thing that moves.
-        GITLAB_REPO_URL = 'https://github.com/MangoTim/hku-calendar.git'
+        // The project is PUBLIC, so the clone needs no credential. If it is
+        // made PRIVATE, add a credential id to the git step — see the Checkout
+        // stage. Nothing else in the pipeline changes: the repo is the only
+        // thing that moved.
+        GITLAB_REPO_URL = 'http://192.168.147.52/hku/hku_intranet.git'
 
         // The controller's SSH key for Ansible. The path is relative to the
         // CONTROLLER's home, so the same inventory works from the Jenkins
@@ -368,13 +370,11 @@ pipeline {
 
         stage('Checkout') {
             steps {
-                // TODO: the repository moves from public GitHub to a PRIVATE
-                //       GitLab server. A private repo needs a credential on
-                //       this step, e.g.
-                //         git branch: 'main', credentialsId: 'gitlab-hku-calendar', url: "${GITLAB_REPO_URL}"
-                //       and the credential has to be added in
-                //       Manage Jenkins -> Credentials first (see the setup
-                //       notes at the top of this file).
+                // The project on 192.168.147.52 is PUBLIC, so the clone needs
+                // no credential. When it is made PRIVATE, add one here —
+                //   git branch: 'main', credentialsId: 'gitlab-hku-intranet', url: "${GITLAB_REPO_URL}"
+                // and create the credential in Manage Jenkins -> Credentials
+                // first (see the setup notes at the top of this file).
                 git branch: 'main',
                     url: "${GITLAB_REPO_URL}"
             }
