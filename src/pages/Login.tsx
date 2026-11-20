@@ -118,7 +118,7 @@ export function Login() {
                 </div>
               </div>
               <div className="login-left-foot" style={{ marginTop: 24 }}>
-                HKU Faculty of Engineering · v0928 demo · Single-user
+                HKU Faculty of Engineering · v1119 demo · Single-user
               </div>
             </div>
           </div>

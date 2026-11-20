@@ -1,5 +1,6 @@
 // HKU ENGG Intranet — Mock data (port of static /assets/js/data.js)
-// Mirrors the v0928 schema (EnggIntranetDB) + users.csv seed.
+// Mirrors the v0928 schema (EnggIntranetDB) + users.csv seed — that is the
+// seed's PROVENANCE, not the app version. The app is v1119.
 import type {
   User, Room, Booking, Leave, Task, TaskProgress,
   Announcement, Notification, Holiday,
@@ -151,7 +152,7 @@ export const TASKS: Task[] = [
   { id: 5,  title: 'Identity & SSO admin review',              description: 'Validate Mixed + Graph diagnostics flow.',               status: 'OPEN',        priority: 'HIGH',     dueDate: dPlus(3),  assignedById: 4,  assigneeId: 4,  progressPercent: 20,  completionNote: 'Drafted tab structure',           completedAt: null },
   { id: 6,  title: 'Faculty Office facilities walkthrough',    description: 'Confirm projector, whiteboard setups.',                   status: 'OPEN',        priority: 'LOW',      dueDate: dPlus(14), assignedById: 14, assigneeId: 15, progressPercent: 0,   completionNote: '',                                  completedAt: null },
   { id: 7,  title: 'Quarterly inventory of iPads',             description: 'Count devices in storage vs issued.',                     status: 'IN_PROGRESS', priority: 'NORMAL',   dueDate: dPlus(20), assignedById: 14, assigneeId: 16, progressPercent: 30,  completionNote: 'Storage count done',              completedAt: null },
-  { id: 8,  title: 'Onboarding doc refresh',                   description: 'Update IT onboarding one-pager for v0928 changes.',        status: 'OPEN',        priority: 'NORMAL',   dueDate: dPlus(8),  assignedById: 1,  assigneeId: 2,  progressPercent: 0,   completionNote: '',                                  completedAt: null },
+  { id: 8,  title: 'Onboarding doc refresh',                   description: 'Update IT onboarding one-pager for v1119 changes.',        status: 'OPEN',        priority: 'NORMAL',   dueDate: dPlus(8),  assignedById: 1,  assigneeId: 2,  progressPercent: 0,   completionNote: '',                                  completedAt: null },
   { id: 9,  title: 'Vendor proposal evaluation',               description: 'Score 3 vendors for AV refresh.',                         status: 'OPEN',        priority: 'NORMAL',   dueDate: dPlus(12), assignedById: 8,  assigneeId: 9,  progressPercent: 10,  completionNote: 'RFI sent',                        completedAt: null },
   { id: 10, title: 'Year-end accounts reconciliation',          description: 'Match invoices, prep handover binder.',                   status: 'DONE',        priority: 'HIGH',     dueDate: dPlus(-2), assignedById: 8,  assigneeId: 10, progressPercent: 100, completionNote: 'Submitted',                       completedAt: '2026-09-28T17:00:00' }
 ];

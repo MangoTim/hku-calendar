@@ -67,7 +67,7 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
       {ROLE.isAdmin() && <NavGroup title="Admin" items={ADMIN_ITEMS} onNavigate={onClose} />}
       {ROLE.canSeeAudit() && <NavGroup title="Compliance" items={AUDIT_ITEMS} onNavigate={onClose} />}
       <div className="sidebar__spacer"></div>
-      <div className="sidebar__footer">v0928 · Demo · Single-user</div>
+      <div className="sidebar__footer">v1119 · Demo · Single-user</div>
     </aside>
   );
 }
