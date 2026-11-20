@@ -38,7 +38,10 @@
 #                           /app/backups (the volume below).
 # ---------------------------------------------------------------------------
 
-ARG BUN_VERSION=1.3
+# Bun 1.4, not 1.3: the 1.3-alpine base was last published 2026-05-13 and
+# is frozen — 7 HIGH CVEs sit in its openssl/busybox and no newer 1.3 tag
+# exists to pull. The 1.4-alpine base scans 0 HIGH / 0 CRITICAL.
+ARG BUN_VERSION=1.4
 
 # ---------- Stage 1: install + build ----------
 # The builder stays on the Debian variant on purpose: vite's toolchain
@@ -64,7 +67,7 @@ RUN bun run build
 # Alpine, not the Debian slim variant. The Debian base inherited 100
 # HIGH/CRITICAL CVEs (3 of them CRITICAL, all in perl-base) from
 # oven/bun:1.3-slim, and the client sees every one of them in the Aqua
-# console. The alpine base carries 4 HIGH / 0 CRITICAL instead.
+# console. The alpine base carries 0 HIGH / 0 CRITICAL instead.
 # Nothing here is a glibc binary: the shipped code is the vite bundle plus
 # pure-JS server deps (cors, express, jose, nodemailer, pg), so musl is safe.
 FROM oven/bun:${BUN_VERSION}-alpine AS runtime
