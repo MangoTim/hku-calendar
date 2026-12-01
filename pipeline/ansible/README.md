@@ -4,11 +4,16 @@ The pipeline builds the image, pushes it to the registry, scans it, and then
 **stops**. This directory is what actually puts it on a site.
 
 ```
-build → push → scan ──▶ deploy UAT ──▶ MANUAL APPROVAL ──▶ deploy PROD
-                          .104:8097                          .105:8093
-                          db engg_intranet_uat               db engg_intranet
-                          (db on .103)                       (db on .103)
+build → push → scan ──▶ deploy UAT ──▶ record ──▶ [ approval ] ──▶ deploy PROD
+                          .104:8097                           .105:8093
+                          db engg_intranet_uat                db engg_intranet
+                          (db on .103)                        (db on .103)
 ```
+
+The deploy is split across **two Jenkins jobs**. The UAT job builds, scans and
+deploys UAT, then writes down what it deployed. The PROD job reads that record
+back, and the approval happens inside it — so the gate is a job boundary, and
+the human test is not squeezed into a suspended build.
 
 Both sites run the **same tag** — the one the pipeline pushed and scanned. The
 approval decides *whether* those exact bytes reach production, never *which*
@@ -21,8 +26,15 @@ Three tiers, three hosts.
 | Host | What it is for the intranet | Deploy user |
 |---|---|---|
 | `192.168.147.103` | **the data tier** — PostgreSQL 14, holding BOTH databases. The other demo's DR site joins this host later | — |
-| `192.168.147.104` | **UAT** — the intranet container only | `uat` |
-| `192.168.147.105` | **PROD** — the live site, plus Jenkins, the image registry and Aqua (CI stays here until it gets a host of its own) | `rhai` |
+| `192.168.147.104` | **UAT + CI** — the intranet container, and the pipeline itself (Jenkins, the image registry, Trivy). UAT pulls the image over loopback | `uat` |
+| `192.168.147.105` | **PROD** — the live site only. No CI on the box: PROD pulls the image from the registry over the network | `rhai` |
+
+CI sits with UAT rather than with PROD on purpose. The pipeline builds and
+pushes images, which is untrusted work — it runs the app's install scripts and
+third-party packages. The database is the asset that has to stay away from
+untrusted work; the application host is a much smaller prize, and the PROD
+container there runs as a non-root user out of a systemd unit that the
+pipeline never touches.
 
 The database is **not** on the UAT host. Both environments reach it over the
 network, from their own host, with their own database role:
@@ -59,10 +71,10 @@ Same as the RHEL MCP pipeline (`products/mcp-dr-pipeline/ansible/`):
 ## One-time host setup — UAT (`192.168.147.104`, user `uat`)
 
 `.104` used to be the DR site of the other demo. It is now the intranet's UAT
-host, so it needs the same treatment the other sites have.
+host **and** the CI host, so it needs the same treatment the other sites have
+— plus the pipeline stack that moved here from `.105`.
 
-1. **The deploy user `uat`.** It does not exist on `.104` yet (the box has
-   `podman` and `dr`). It is a plain user, not in `wheel`:
+1. **The deploy user `uat`.** A plain user, not in `wheel`:
 
    ```bash
    useradd -m -s /bin/bash uat
@@ -70,7 +82,7 @@ host, so it needs the same treatment the other sites have.
    ```
 
    Lingering is what keeps the systemd *user* manager alive between SSH
-   sessions, so the unit comes back after a reboot.
+   sessions, so the unit comes back after a reboot. **Done.**
 
 2. **The environment file must exist:**
 
@@ -97,10 +109,10 @@ host, so it needs the same treatment the other sites have.
    ships 3.6 as `/usr/bin/python3` and ansible-core ≥ 2.15 will not use it.
    This host has no RHEL entitlement, so the package was installed from the
    same RPMs the other sites use (`python39`, `python39-libs`,
-   `python39-pip-wheel`, `python39-setuptools-wheel`, `chkconfig`).
+   `python39-pip-wheel`, `python39-setuptools-wheel`, `chkconfig`). **Done.**
 
 4. **The pipeline's SSH key** in `/home/uat/.ssh/authorized_keys` (mode 0600).
-   It is the same key the other sites use (`id_rhai108_rsa`).
+   It is the same key the other sites use (`id_rhai108_rsa`). **Done.**
 
 5. **Open the UAT port:**
 
@@ -111,56 +123,86 @@ host, so it needs the same treatment the other sites have.
    ```
 
    Without this the UAT container starts but nothing can reach it from outside
-   the host.
+   the host. **Done.**
+
+6. **The CI stack that moved here from `.105`** — Jenkins (`:8081`) and the image
+   registry (`:8082`). Their volumes were copied verbatim, so the registry's
+   repositories and the Jenkins jobs came across unchanged. See the top-level
+   README for the move itself. (The scanner needs nothing on the host at all:
+   Trivy is run as a container inside the build.)
 
 ## One-time host setup — the database host (`192.168.147.103`)
 
-PostgreSQL 14 is already running there on `0.0.0.0:5432` with the `engg_intranet`
-database. Two things have to change before UAT can share it.
+PostgreSQL 14 is already running there on `0.0.0.0:5432` with the
+`engg_intranet` database. Three things have to change before UAT can share it.
 
-1. **The UAT database** — created by the application itself
-   (`ensureDatabaseExists()` in `server/src/db.ts`), which needs a role that may
-   create a database. That is `engg_prod`'s job here, so:
-
-   ```sql
-   CREATE DATABASE engg_intranet_uat;
-   ```
-
-2. **One role per environment, with its own grants:**
+1. **One role per environment.** The `engg_intranet` database and its tables
+   were created by the `postgres` superuser, so the ownership moves too —
+   otherwise the new role could read nothing:
 
    ```sql
    CREATE ROLE engg_uat   LOGIN PASSWORD '<uat password>';
    CREATE ROLE engg_prod  LOGIN PASSWORD '<prod password>';
 
+   CREATE DATABASE engg_intranet_uat OWNER engg_uat;
+   ALTER DATABASE engg_intranet OWNER TO engg_prod;
+   ALTER SCHEMA public OWNER TO engg_prod;      -- and engg_uat in the UAT db
+   -- then, for every table / view in engg_intranet:
+   ALTER TABLE public.<name> OWNER TO engg_prod;
+   ```
+
+2. **CONNECT is not PUBLIC any more.** By default every role may connect to
+   every database, so the grant has to be made explicitly:
+
+   ```sql
    REVOKE ALL ON DATABASE engg_intranet      FROM PUBLIC;
    REVOKE ALL ON DATABASE engg_intranet_uat  FROM PUBLIC;
-   GRANT CONNECT ON DATABASE engg_intranet      TO engg_prod;
-   GRANT CONNECT ON DATABASE engg_intranet_uat  TO engg_uat;
+   GRANT CONNECT, TEMPORARY ON DATABASE engg_intranet      TO engg_prod;
+   GRANT CONNECT, TEMPORARY ON DATABASE engg_intranet_uat  TO engg_uat;
    ```
 
-3. **`pg_hba.conf` — close the open rule.** The file currently carries
-   `host all all 0.0.0.0/0 md5`, which lets *any* reachable host open *any*
-   database with *any* password. Replace it with per-environment rules that
-   match the role, the database and the source host together:
+3. **`pg_hba.conf` — one rule per environment, ABOVE the generic one.** The
+   file also carries `host all all 0.0.0.0/0 md5`, which the other demos on this
+   server rely on, so it **stays**. The intranet rules go
+   above it, where they are matched first:
 
    ```
-   host  engg_intranet      engg_prod   192.168.147.105/32   md5
-   host  engg_intranet_uat  engg_uat    192.168.147.104/32   md5
+   host  engg_intranet_uat  engg_uat   192.168.147.104/32   md5
+   host  engg_intranet      engg_prod  192.168.147.105/32   md5
+   host  engg_intranet_uat  engg_uat   0.0.0.0/0            reject
+   host  engg_intranet_uat  engg_prod  0.0.0.0/0            reject
+   host  engg_intranet      engg_uat   0.0.0.0/0            reject
+   host  engg_intranet      engg_prod  0.0.0.0/0            reject
    ```
 
-   Then `SELECT pg_reload_conf();`.
+   The first two lines are the only way in; the four `reject` lines close
+   every other combination — including a UAT container reaching for the
+   production database. Then `systemctl reload postgresql-14`.
 
    Without this, "separate databases" is only a naming convention — the roles
    are what actually enforce it.
 
+   The check, from each host:
+
+   ```
+   # from .104 — allowed
+   psql -h 192.168.147.103 -U engg_uat -d engg_intranet_uat
+   # from .104 — rejected
+   psql -h 192.168.147.103 -U engg_uat -d engg_intranet
+   ```
+
 ## One-time host setup — PROD (`192.168.147.105`, user `rhai`)
 
 The PROD environment file already exists at `/home/rhai/hku-intranet/env.list`
-(mode 0600), carrying `DB_NAME=engg_intranet` and `DB_USER=engg_prod`. The
-Jenkins agent needs `ansible-playbook` and the SSH key — both are already there
-for the `mcp-dr-pipeline` job (same agent container, same key). If the agent
-container was recreated, re-run
-`products/mcp-dr-pipeline/scripts/install-jenkins-tools.sh`; it is idempotent.
+(mode 0600), carrying `DB_NAME=engg_intranet` and `DB_USER=engg_prod` — the
+PROD role, not the `postgres` superuser. The Jenkins agent needs
+`ansible-playbook` and the SSH key — both are already there for the
+`mcp-dr-pipeline` job (same agent container, same key). If the agent container
+was recreated, re-run `scripts/install-jenkins-tools.sh`; it is idempotent.
+
+PROD has no CI on it. The image is pulled from the registry on `.104` over the
+network, and the PROD systemd user unit is the only thing the pipeline writes
+on the host.
 
 ## Running it by hand
 
@@ -172,12 +214,12 @@ cd ansible
 # UAT
 ansible-playbook -i inventory.ini deploy.yml \
     -e intranet_target=intranet_uat \
-    -e intranet_image=192.168.147.105:8082/hku-intranet:v1.1.28102612
+    -e intranet_image=192.168.147.104:8082/hku-intranet:v1.1.28102612
 
 # PROD
 ansible-playbook -i inventory.ini deploy.yml \
     -e intranet_target=intranet_prod \
-    -e intranet_image=192.168.147.105:8082/hku-intranet:v1.1.28102612
+    -e intranet_image=192.168.147.104:8082/hku-intranet:v1.1.28102612
 ```
 
 Add `--check --diff` first to see what would change.
@@ -212,8 +254,9 @@ carries the host it must reach.
 4. Installs the systemd user unit and **restarts** it. (Not `enable --now`:
    that is a no-op on an already-active unit, so the container would keep
    running the previous image.)
-5. Waits for the port, then checks `/health` (liveness) and `/health/ready`
-   (readiness — a real `SELECT 1` against the database).
+5. Waits for the port, then checks `/health` (liveness) and
+   `/health/ready` (readiness — it names the database and reports
+   whether it answers).
 6. Asserts the running container is the promoted image, and that the site is
    talking to the database it is supposed to talk to.
 7. Removes the superseded images. `rmi` refuses to remove an image a running
@@ -222,13 +265,19 @@ carries the host it must reach.
 ## Checking a site
 
 ```bash
-curl -s http://192.168.147.104:8097/health          # UAT
-curl -s http://192.168.147.104:8097/health/ready     # UAT  -> "database":"engg_intranet_uat"
-curl -s http://192.168.147.105:8093/health/ready     # PROD -> "database":"engg_intranet"
+curl -s http://192.168.147.104:8097/health              # UAT
+curl -s http://192.168.147.104:8097/health/ready         # UAT  -> {"status":"ok","db":"ok","database":"engg_intranet_uat"}
+curl -s http://192.168.147.105:8093/health/ready         # PROD -> {"status":"ok","db":"ok","database":"engg_intranet"}
 
 ssh uat@192.168.147.104 'systemctl --user status hku-intranet-uat.service; podman images'
 ssh rhai@192.168.147.105 'systemctl --user status hku-intranet.service; podman images'
 ```
 
-The database name in `/health/ready` is the quickest proof that UAT and PROD
-are different environments and not the same data wearing two hats.
+The database name in `/health/ready` is the quickest proof that UAT and
+PROD are different environments and not the same data wearing two hats.
+
+`/health/ready` is **anonymous**: it answers 200 with the database name when
+the database answers, and 503 with the same name plus the error when it does
+not. The other database endpoint, `/api/db/connection`, is an **admin** page
+— it names the same database but answers `401` to an anonymous probe, so it
+belongs to the browser, not to a script.

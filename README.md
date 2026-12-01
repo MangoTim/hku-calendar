@@ -1,239 +1,166 @@
-# HKU ENGG Intranet — React + Vite + TypeScript demo
+# HKU ENGG Intranet
 
-This is the React port of the HKU ENGG Faculty Intranet faculty intranet demo. The original static build runs on **port 8090** (`products/Demo_hku/webpage/`); this React port runs on **port 8091** with a small Express + pg backend on **port 8092** that persists the audit trail + system logs to PostgreSQL on **`192.168.147.103`** (`engg_intranet` DB).
+The React port of the HKU ENGG Faculty Intranet: a booking and leave
+application with an audit trail, a daily digest, a scheduler and an admin
+area, on React + Vite + TypeScript in front and Bun + Express + PostgreSQL
+behind.
 
-## Quick start
+This branch is `demo`. It is the **independent lab** — three brand-new
+hosts, three databases, and nothing in common with the `.103`/`.104`/`.105`
+lab where the live site is being tested from outside. Nothing in this branch
+can reach that lab, and nothing in that lab can reach this one.
+
+## What is in this repository
+
+    the application   the repository root — src/, server/, public/, the
+                      Containerfile, the SOW. ONE copy, shared by all three
+                      environments: the code is the same everywhere, only the
+                      configuration differs.
+
+    pipeline/         the CI/CD chain — the UAT job (Jenkinsfile), the PROD
+                      job (Jenkinsfile.prod), the Ansible roles, the scan
+                      scripts and the design picture.
+
+    sites/            one self-contained folder per environment — the
+                      installer you run on a VM, the environment-file
+                      template and that site's values.
+
+## The three hosts
+
+| Host | What runs there | Deploy user | Port |
+|---|---|---|---|
+| `192.168.147.110` | **DEV + CI** — Jenkins `:8081`, the image registry `:8082`, Trivy, the DEV container, and the DEV database | `dev` | 8096 |
+| `192.168.147.111` | **UAT** — the UAT container and the UAT database | `uat` | 8097 |
+| `192.168.147.112` | **PROD** — the PROD container and the PROD database | `rhai` | 8093 |
+
+**One PostgreSQL per host**, not one server with three databases. Each site
+runs its own database container on its own host, with its own role and its own
+password, and the application reaches it over `127.0.0.1` on the host
+network. The database of one environment is therefore a different server, a
+different process and a different set of credentials — not merely a
+different name on a shared instance.
+
+That is possible because the backup is a plain-JSON logical dump rather than
+`pg_dump`'s custom archive format, so the runtime image carries no PostgreSQL
+client at all — the application never needs to reach another machine to
+find its data.
+
+**CI sits with DEV, not with UAT or PROD.** The pipeline builds and pushes
+images, which is untrusted work: it runs the app's install scripts and
+third-party packages. The database is the asset that has to stay away from
+untrusted work. With one database per host, a build can only ever reach the
+DEV database — the one whose contents are meant to be disposable.
+
+| | DEV | UAT | PROD |
+|---|---|---|---|
+| Database | `engg_intranet_dev` | `engg_intranet_uat` | `engg_intranet` |
+| DB role | `engg_dev` | `engg_uat` | `engg_prod` |
+| Container | `hku-intranet-dev` | `hku-intranet-uat` | `hku-intranet` |
+| systemd unit | `hku-intranet-dev.service` | `hku-intranet-uat.service` | `hku-intranet.service` |
+| Environment file | `hku-intranet-dev.env` | `hku-intranet-uat.env` | `env.list` |
+
+## Running it on a laptop
+
+No container, no image, no scan — the dev server talks to PostgreSQL
+directly.
 
 ```bash
 # Install (one time)
 bun install
 cd server && bun install && cd ..
 
-# Start the audit API (port 8092 — talks to .103 PostgreSQL)
+# Start the API (port 8092)
 cd server && bun run src/index.ts
 
 # Start the Vite dev server (port 8091 — proxies /api to 8092)
 bun run dev
 ```
 
-Open <http://localhost:8091/login> in a browser. Hard-refresh after the API stops/starts so `/admin` reflects the new ONLINE/OFFLINE state.
+Open <http://localhost:8091/login>. Hard-refresh after the API stops and
+starts, so `/admin` reflects the new ONLINE/OFFLINE state.
 
-## CI/CD pipeline — UAT → manual approval → PROD
+The API reads `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`
+from the environment. Without them it uses the development fallbacks in
+`server/src/db.ts` — which point at the old shared data tier. Give it a
+database of its own.
 
-`Jenkinsfile` builds the image **once**, scans it, deploys it to UAT, and then
-**stops and waits for a human**. The same tag and the same digest that passed
-the UAT check is what goes to production — the approval decides *whether those
-exact bytes* ship, never *which* bytes ship.
+## The pipeline
+
+Two jobs, one repository, one registry.
 
 ```
-Checkout → Resolve Version → Code Scan → Build Image → Push to Registry
-  → Image Scan → Deploy & Verify → DEPLOY UAT → SMOKE TEST UAT
-  → [ MANUAL APPROVAL ] → DEPLOY PROD → VERIFY PROD
+JOB pipeline-uat  (pipeline/Jenkinsfile)
+   Checkout → Fetch App Source → Resolve Version → Code Scan →
+   Build Image → Push to Registry → Image Scan → Deploy & Verify →
+   Deploy DEV → Deploy UAT → Record Promotion
+
+JOB pipeline-prod  (pipeline/Jenkinsfile.prod)
+   Checkout → Load Promotion Record → Verify Promotion →
+   Manual Approval → Deploy PROD
 ```
 
-| Stage | What it does | Gate |
-|---|---|---|
-| `Code Scan (secrets + dependencies)` | `trivy fs --scanners secret` on the source tree + `bun audit --audit-level=high` — **before** the build, so a hardcoded secret is caught before it is baked into a layer | **yes** |
-| `Build Image` | Podman build of the builder image and the runtime image | |
-| `Push to Registry` | Pushes to the registry on `.105` and records the digest | |
-| `Image Scan` | Aqua registry scan + Trivy on the OS packages and the libraries | **yes** |
-| `Deploy & Verify` | Boots the image once on the CI host (port 8094) to prove it starts | |
-| `Deploy UAT (Database & Application)` | Ansible deploys to `.104:8097`, database `engg_intranet_uat` | |
-| `Manual Approval` | A Jenkins `input` step — the build waits here | **yes** |
-| `Deploy PROD (Database & Application)` | Ansible deploys to `.105:8093`, database `engg_intranet` | |
+The UAT job never touches production and the PROD job has no trigger — a
+human starts it, after the UAT test has passed. The two are joined by a
+promotion record file under `JENKINS_HOME` that carries the tested bytes
+across the job boundary, so the approval decides *whether those exact bytes*
+ship, never *which* bytes ship.
 
-### The hosts — it is not one machine
+Both jobs read from this repository on GitHub, on the `demo` branch:
 
-| Host | What of the intranet runs there | Deploy user |
-|---|---|---|
-| `192.168.147.103` | **the data tier** — PostgreSQL 14, holding BOTH databases (one role per environment) | — |
-| `192.168.147.104` | **UAT** — the intranet container | `uat` |
-| `192.168.147.105` | **PROD** — the live site, plus Jenkins, the image registry and Aqua | `rhai` |
+    SCM:         Git | https://github.com/MangoTim/hku-calendar.git
+    Branch:      */demo
+    Script Path: pipeline/Jenkinsfile      (job pipeline-uat)
+    Script Path: pipeline/Jenkinsfile.prod (job pipeline-prod)
 
-Jenkins on `.105` builds the image, pushes it to the registry on `.105`, and
-Ansible pushes it **over the network** to `.104` for UAT and back to `.105` for
-PROD. The PostgreSQL server stays on `.103` for both environments — each
-reaches it with its own role (`engg_uat` / `engg_prod`), so UAT cannot open the
-PROD database even though both live on the same instance.
+The repository is public, so there is no credential to attach.
 
-CI shares the `.105` box with PROD until it gets a host of its own, and the
-other demo's DR site joins `.103` (the standby replica goes there).
+The scanner is **Trivy**, Apache-2.0 and open source, run as an ephemeral
+container against the public vulnerability database. There is no commercial
+console, no licence and no account. Five hard gates: secrets in the source
+tree, HIGH/CRITICAL dependency advisories, Containerfile misconfiguration
+(including the root-user rule, DS002), the `USER` of the image that was
+actually built, and HIGH/CRITICAL OS CVEs in the runtime base.
 
-| | UAT | PROD |
-|---|---|---|
-| URL | <http://192.168.147.104:8097/> | <http://192.168.147.105:8093/> (also `http://intranet.mango.demo/`) |
-| Database | `engg_intranet_uat` | `engg_intranet` |
-| DB role | `engg_uat` | `engg_prod` |
-| Container | `hku-intranet-uat` | `hku-intranet` |
-| systemd unit | `hku-intranet-uat.service` | `hku-intranet.service` |
+The full walkthrough, including the one-time setup on each host, is in
+[`pipeline/README.md`](pipeline/README.md) and
+[`pipeline/RUNBOOK.md`](pipeline/RUNBOOK.md).
 
-Check which environment you are talking to:
+## The site bundles
+
+`sites/dev`, `sites/uat` and `sites/prod` are one folder per environment.
+Each is self-contained: copy it to the matching VM and run the installer.
 
 ```bash
-curl -s http://192.168.147.104:8097/health/ready     # -> "database":"engg_intranet_uat"
-curl -s http://192.168.147.105:8093/health/ready     # -> "database":"engg_intranet"
+# on the target VM, as root
+sudo bash install.sh
 ```
 
-### The approval gate
+The installer creates the site's own non-root user, enables linger, creates
+the directories, installs the pipeline's SSH key, opens the port, writes the
+environment file — the only place the secrets live — and starts that
+host's own PostgreSQL container with its own database and its own role. It is
+idempotent.
 
-`input` is **core Jenkins** — no plugin needed. The message shows the image
-tag, the digest and the UAT URL, so the approver can check UAT first. Reject
-(or let the 30-minute timeout expire) and the build fails at that stage —
-PROD is not touched and the old container keeps running.
+It does **not** install the application: the pipeline does that, from the
+image it built, scanned and pushed.
 
-### The secrets never travel through Jenkins
+See [`sites/README.md`](sites/README.md).
 
-The environment file (database password, Entra client secret, SSO cookie
-secret) lives on each host with mode 0600. Jenkins only chooses the image, the
-port and the database name. The UAT environment file is **derived** from the
-one on the UAT host — with `PORT` and `DB_NAME` rewritten. Its database role
-and password are UAT's own, so UAT never holds a credential that can open the
-PROD database.
+## Deploying on the customer's own servers
 
-### One repo, one branch
+The shape of an on-prem install:
 
-UAT and PROD run the same code. The difference between them is configuration
-(host, port, env file, database), not branches. Branches are for feature work
-merged into `main`; the environment gate is the `input` step, not the branch.
+    1. copy this repository to the customer's server
+    2. copy sites/<environment>/ to the matching VM
+    3. on the VM:  sudo bash install.sh
+    4. run the pipeline, or move the image across and start the unit
 
-> The repo now lives on the GitLab server at `192.168.147.52`, in the group
-> `hku`, as `hku_intranet`. `GITLAB_REPO_URL` in the `environment` block of
-> the `Jenkinsfile` points at it. The project is public for now, so the git
-> step needs no credential — add one when it is made private.
+Step 3 needs nothing from this repository but the folder itself — every
+secret is generated on the host or supplied by the operator, and none of them
+travels through Jenkins.
 
-See `ansible/README.md` for the one-time host setup and how to run the
-playbook by hand.
+## The design picture
 
-## Demo users
-
-All seeded in `src/lib/data.ts` (`USERS`). Login is a one-click picker — no password required:
-
-| Username | Role | Team |
-|---|---|---|
-| `dean` | TASK_MANAGER | Dean's Office |
-| `sec1` / `sec2` | TASK_MANAGER | Dean's Office |
-| `it_lead` (Grace Ng) | ADMIN | IT Admin |
-| `it1` (Carl Ho) | ADMIN | IT Admin |
-| `it2` (Betty Lam) | ADMIN | IT Admin |
-| `auditor1` (Helen Audit) | AUDITOR | IT Admin |
-| `acc_lead` / `oa_lead` / `fac_lead` | TASK_MANAGER | various |
-| everyone else | USER | various |
-
-Demo is single-user — only one session at a time per browser.
-
-## Architecture
-
-```
-Browser (8091)  →  Vite proxy  →  Express + pg  →  PostgreSQL
-                                   (8092)         (.103 / engg_intranet)
-       │                                  
-       ├── React app (8091)
-       │   ├── Auth context (session)
-       │   ├── AppShell + Sidebar + Topbar
-       │   ├── Module pages (Dashboard, Tasks, Bookings, Leave,
-       │   │                Announcements, Notifications, Profile)
-       │   └── Admin pages (Home, Rooms, Users, Task settings,
-       │                    Holidays, Database, Backup,
-       │                    Audit, System Logs)
-       │
-       └── localStorage keys (per-browser overrides)
-            encmq_user_rooms, _tasks, _bookings, _leave,
-            _announcements, _notification_state, _settings,
-            _holidays, _database_config, _backup_config,
-            _user_overrides
-```
-
-| Layer | Storage | Notes |
-|---|---|---|
-| Users (auth) | seed only | No LS override for credentials (login is one-click) |
-| User role/enable overrides | LS `engg_user_user_overrides` | Admin Users page |
-| Rooms / Bookings / Leave / Tasks / Announcements | seed + LS override | Last-writer-wins merge by id |
-| Notifications (read state) | LS per-user state map | Per-user, not per-record |
-| Holidays | seed + LS added + LS removed (date set) | Reset to seed clears LS keys |
-| Task alert window | LS `engg_user_settings` | |
-| DB + Backup config | LS | Last-writer-wins merge |
-| **Audit events** | **`.103/engg_intranet/audit_events`** | API server on 8092 |
-| **System logs** | **`.103/engg_intranet/system_logs`** | API server on 8092 |
-
-## Audit + Backup API (port 8092)
-
-```
-GET  /health                 → { status: "ok", db: "ok" }
-GET  /api/audit-events       → AuditEvent[]
-POST /api/audit-events       → AuditEvent (201)
-GET  /api/system-logs        → SystemLog[]
-POST /api/system-logs        → SystemLog (201)
-PATCH /api/system-logs/:id   → SystemLog (toggles `resolved`)
-GET  /api/backups            → BackupMeta[] (newest first; sizeBytes + per-key item counts)
-POST /api/backups            → BackupMeta (201) — body: { label, keys, retention }
-GET  /api/backups/:id        → BackupSnapshot (full JSON incl. all captured LS keys)
-DELETE /api/backups/:id      → 204
-```
-
-Backups are stored as standalone JSON files under `server/backups/` — each snapshot is one file keyed by ISO timestamp + sanitised label. Retention is enforced on every save (oldest pruned past the limit).
-
-Auto-bootstraps on first start:
-- Creates `engg_intranet` DB on `192.168.147.103:5432` if missing
-- Creates `audit_events` + `system_logs` tables (with `created_at DESC` indexes)
-- Seeds from `src/lib/data.ts` (`AUDIT_EVENTS` + `SYSTEM_LOGS`) only if tables are empty
-- Re-syncs the SERIAL past the max seeded id so subsequent inserts don't collide
-
-Override host/user/password via env vars:
-```bash
-DB_HOST=... DB_USER=... DB_PASSWORD=... bun run db.server.ts
-```
-
-## Module map
-
-| Module | Lib | Pages |
-|---|---|---|
-| Auth | `lib/auth` (in `contexts/`) | `Login` |
-| Dashboard | — | `Dashboard` |
-| Bookings | `lib/bookings` | `Bookings`, `BookingForm`, `BookingDetail` |
-| Leave | `lib/leave` | `Leave`, `LeaveForm`, `LeaveDetail` |
-| Tasks | `lib/tasks` | `Tasks`, `TasksMy`, `TaskForm`, `TaskDetail` |
-| Announcements | `lib/announcements` | `Announcements`, `AnnouncementForm`, `AnnouncementDetail` |
-| Notifications | `lib/notifications` | `Notifications` |
-| Profile | — | `Profile` |
-| Admin: Rooms | `lib/rooms` | `AdminRooms`, `AdminRoomForm` |
-| Admin: Users | `lib/userAdmin` | `AdminUsers` |
-| Admin: Holidays + Task settings + Database + Backup | `lib/settings` | `AdminHolidays`, `AdminTaskSettings`, `AdminDatabase`, `AdminBackup` |
-| Admin: Audit + System Logs | `lib/audit` (remote API) | `AdminAudit`, `AdminSystemLogs` |
-| Admin: SSO + Database + Backup + Audit + System Logs + Identity | — | `AdminHome` + placeholders |
-
-## Roles
-
-```ts
-ROLE.isAdmin()       // ADMIN — full access
-ROLE.isTaskManager() // TASK_MANAGER + ADMIN — task CRUD
-ROLE.canSeeAudit()   // ADMIN + AUDITOR — /admin/audit, /admin/system-logs
-```
-
-Users without ADMIN role are redirected from `/admin/*` to `/dashboard`.
-
-## Phases (build history)
-
-| Phase | Scope |
-|---|---|
-| 1 | Skeleton + design system + sidebar |
-| 2 | Bookings (calendar + new/edit/detail + ICS + team filter) |
-| 3 | Leave (month + new + ICS + holiday block) |
-| 4 | Tasks (list + new + detail + progress + due-soon + history) |
-| 5 | Announcements + Notifications + Profile |
-| 6 | Admin overview + Rooms + Users + Task settings + Holidays |
-| 7a | Admin: Database + Backup (UI demo, LS-backed) |
-| 7b | Admin: SSO + Identity providers — **on hold** awaiting network team input |
-| 8 | Admin: Audit + System Logs (real `.103` PostgreSQL via API on :8092) |
-| 9 | Polish (README, a11y, responsive, disabled-room fix) |
-| 10 | **Real backup wiring** (POST /api/backups + restore reloads) |
-
-## Gotchas (worth knowing)
-
-- **`/admin/sso` is a placeholder** — awaiting specs from your network team
-- **Database admin page is UI-only** — connection config stored in LS; the probe returns canned messages for `.103` / `sqlserver.engg.hku` / localhost. No real connection.
-- **Backup** — Run now POSTs a snapshot of all `engg_user_*` localStorage keys to `:8092/api/backups`; restore GETs the snapshot and writes the keys back, then reloads. Auto-scheduling is UI-only (cron field accepts input but no scheduler runs).
-- **Audit events are not auto-generated** — only seed + manual POSTs. CRUD on rooms/tasks/bookings/leave does NOT currently emit audit events. (Could be wired if needed.)
-- **Vite proxy** — `/api` + `/health` on :8091 forward to :8092 (configured in `vite.config.ts`). Restart Vite after changing the proxy.
-- **localStorage is per-browser** — open in a fresh browser/private window to see the seed state (no overrides).
-- **Browser tabs share LS** — `Ctrl+Shift+R` (hard-refresh) is required after switching modules or restarting Vite to avoid seeing stale JS modules.
-- **DB credentials are hardcoded** in `server/src/db.ts` (defaults to `postgres/redhat@192.168.147.103`). Override via env vars before sharing.
+`pipeline/docs/diagrams/` holds the design picture and the scripts that draw
+it. `pipeline/docs/diagrams/pipeline/diagram-design.html` opens it in a
+browser.
