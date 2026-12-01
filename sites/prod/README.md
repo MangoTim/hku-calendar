@@ -35,13 +35,13 @@ The application is NOT installed by this script. The pipeline installs it, from
 the image it built, scanned and pushed. The deploy step for this site is:
 
     ansible-playbook -i inventory.ini deploy.yml \
-        -e intranet_target=intranet_PROD \
+        -e intranet_target=intranet_prod \
         -e intranet_image=<registry>/hku-intranet:<tag>
 
 Check the database:
 
-    podman exec hku-postgres-PROD /usr/local/bin/psql \
-        --username dbadmin --dbname engg_intranet -c '\l'
+    podman exec hku-postgres-prod /usr/local/bin/psql \
+        --username engg_prod --dbname engg_intranet -c '\l'
 
 ## The secrets
 
@@ -55,4 +55,4 @@ another site, and neither ever travels through Jenkins.
 The password for the application database role is generated on the first run
 and written to BOTH files, so the two always agree. To choose it yourself:
 
-    sudo DB_PASSWORD='...' SS0_COOKIE_SECRET='...' bash install.sh
+    sudo DB_PASSWORD='...' SSO_COOKIE_SECRET='...' bash install.sh

@@ -116,7 +116,7 @@ pipeline {
         // The controller's SSH key for Ansible. The Jenkins container's HOME
         // is /home/server, not JENKINS_HOME, so the "~" in ansible.cfg would
         // not resolve — the deploy stage exports ANSIBLE_PRIVATE_KEY_FILE.
-        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_rhai108_rsa'
+        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_intranet_lab_rsa'
 
         // Where the promotion records are. The UAT job writes them here and
         // this job reads them from here.

@@ -6,36 +6,43 @@ to check a site, how to roll back.
 The *design* is in [`README.md`](README.md) — the stages, the topology and the
 one-time host setup. This file is the day-two document.
 
+> This is the **independent** lab: `.110` (DEV + CI), `.111` (UAT), `.112`
+> (PROD). It shares nothing with the `.103` / `.104` / `.105` lab where the live
+> site is being tested from outside — not a host, not a database, not a Jenkins
+> job, not a registry, not an SSH key. Nothing here can start, stop or
+> reconfigure anything in that lab.
+
 ---
 
 ## 1. The addresses
 
 | What | Where |
 |---|---|
-| Jenkins | `http://192.168.147.104:8081` |
-| image registry | `http://192.168.147.104:8082` |
+| Jenkins | `http://192.168.147.110:8081` |
+| image registry | `http://192.168.147.110:8082` |
 | scanner | Trivy, Apache-2.0, run in the build — no console, no account |
-| UAT site | `http://192.168.147.104:8097` |
-| PROD site | `http://192.168.147.105:8093` |
-| database | `192.168.147.103:5432` — two databases, two roles |
-| pipeline repo | `git@192.168.147.52:hku/pipeline_uat.git` (self-hosted GitLab) |
-| application repo | `git@192.168.147.52:hku/hku_intranet.git` (self-hosted GitLab) |
+| DEV site | `http://192.168.147.110:8096` |
+| UAT site | `http://192.168.147.111:8097` |
+| PROD site | `http://192.168.147.112:8093` |
+| databases | **one per host**, on `127.0.0.1:5432` — `engg_intranet_dev`, `engg_intranet_uat`, `engg_intranet` |
+| pipeline repo | `https://github.com/MangoTim/hku-calendar.git`, branch `demo` (public — no credential) |
+| application repo | the same repository, pinned at the tag `demo-v1.0.0` |
 
 ## 2. Running a build
 
 ### The UAT job
 
-1. Open Jenkins at `http://192.168.147.104:8081`.
-2. Pick the job **`pipeline-uat`** — it is a NEW job, separate from
-   `mcp-dr-pipeline` and its two drill jobs.
-3. *Build Now*. The job checks out `main` of `hku/pipeline_uat` and clones the
-   application at the pinned ref of `hku/hku_intranet`.
+1. Open Jenkins at `http://192.168.147.110:8081`.
+2. Pick the job **`pipeline-uat`**.
+3. *Build Now*. The job checks out the `demo` branch of
+   `MangoTim/hku-calendar` and clones the application at the pinned ref
+   (`APP_REF`, currently the tag `demo-v1.0.0`).
 
-   A push to `main` of `pipeline-uat` starts the same run without the button —
-   the job's `pollSCM` trigger notices within five minutes.
-4. The build runs through the scans, deploys UAT, writes the promotion
-   record and **ends there**. Nothing was deployed to production.
-5. Open the UAT site — `http://192.168.147.104:8097` — and try it. This is
+   A push to `demo` starts the same run without the button — the job's
+   `pollSCM` trigger notices within five minutes.
+4. The build runs through the scans, deploys **DEV**, deploys **UAT**, writes
+   the promotion record and **ends there**. Nothing was deployed to production.
+5. Open the UAT site — `http://192.168.147.111:8097` — and try it. This is
    the human test, and there is no clock on it: it can take an hour or a day.
 
 ### The production job
@@ -65,8 +72,8 @@ Both jobs end with an `emailext` step, so the promotion is announced by mail:
 `✅ PROD promotion #<n> PASSED` with the image, the digest and the UAT build
 it came from, and `❌ PROD promotion #<n> FAILED` with the console link.
 
-The controller on `.104` has **no mail relay of its own** (and no entitlement
-to install one), so the mail account is pointed straight at the corporate MX:
+The controller on `.110` has **no mail relay of its own**, so the mail account
+has to be pointed at a relay that can reach the corporate MX:
 
 | Manage Jenkins → Extended E-mail Notification | |
 |---|---|
@@ -80,25 +87,16 @@ The **from** address must look like a real address or the MX refuses it with
 and the `@systex.com.hk` suffix, so **Manage Jenkins → System → Jenkins
 Location → System Admin E-mail address** must be `tim.wong@systex.com.hk`.
 
-A healthy send looks like this in the build log:
-
-```
-Sending email to: tim.wong@systex.com.hk
-MAIL FROM:<tim.wong@systex.com.hk>
-250 2.0.0 Ok: queued as 46A8A11FB0B
-DEBUG SMTP: message successfully delivered to mail server
-```
-
 ## 3. Checking a site
 
 ```bash
-curl -s http://192.168.147.104:8097/health              # UAT  -> {"status":"ok","db":"ok"}
-curl -s http://192.168.147.104:8097/health/ready         # UAT  -> {"status":"ok","db":"ok","database":"engg_intranet_uat"}
-curl -s http://192.168.147.105:8093/health/ready         # PROD -> {"status":"ok","db":"ok","database":"engg_intranet"}
+curl -s http://192.168.147.110:8096/health/ready         # DEV  -> {"status":"ok","db":"ok","database":"engg_intranet_dev"}
+curl -s http://192.168.147.111:8097/health/ready         # UAT  -> {"status":"ok","db":"ok","database":"engg_intranet_uat"}
+curl -s http://192.168.147.112:8093/health/ready         # PROD -> {"status":"ok","db":"ok","database":"engg_intranet"}
 ```
 
-The database name in `/health/ready` is the quickest proof that UAT and
-PROD are different environments and not the same data wearing two hats.
+The database name in `/health/ready` is the quickest proof that DEV, UAT and
+PROD are different environments and not the same data wearing three hats.
 
 `/health/ready` is **anonymous** — it answers 200 with the database name when
 the database answers, and 503 with the same name plus the error when it does
@@ -109,8 +107,9 @@ anonymous probe, so it is for the browser and not for a script.
 On the hosts themselves:
 
 ```bash
-ssh uat@192.168.147.104  'systemctl --user status hku-intranet-uat.service; podman images'
-ssh rhai@192.168.147.105 'systemctl --user status hku-intranet.service;     podman images'
+ssh dev@192.168.147.110  'systemctl --user status hku-intranet-dev.service; podman images'
+ssh uat@192.168.147.111  'systemctl --user status hku-intranet-uat.service; podman images'
+ssh rhai@192.168.147.112 'systemctl --user status hku-intranet.service;     podman images'
 ```
 
 The image reference in `podman images` must match the tag the approval
@@ -125,11 +124,11 @@ rollback is a deploy of the previous tag:
 cd ansible
 ansible-playbook -i inventory.ini deploy.yml \
     -e intranet_target=intranet_prod \
-    -e intranet_image=192.168.147.104:8082/hku-intranet:v1.1.28102612
+    -e intranet_image=192.168.147.110:8082/hku-intranet:v1.1.28102612
 ```
 
 Add `--check --diff` first to see what would change. The tag must still exist
-in the registry on `.104` — if it was pruned, rebuild it by re-running the
+in the registry on `.110` — if it was pruned, rebuild it by re-running the
 pipeline at that commit.
 
 **The PROD job cannot do this for you.** It never builds and never mints a
@@ -150,7 +149,8 @@ re-gates the old code; the direct deploy above is the quick path.
 | `Push to Registry` | the pushed digest is not the scanned digest | "digest mismatch" |
 | `Image Scan` | Trivy finds a HIGH/CRITICAL misconfiguration in the Containerfile, the built image runs as root, Trivy finds a CRITICAL, or the vulnerability report cannot be written | the Trivy config table, the `image user:` line, the Trivy table, or the report error |
 | `Deploy & Verify` | the image does not start on the CI host | the container log |
-| `Deploy UAT` | the env file is missing, the port does not open, or the readiness endpoint names the wrong database | the Ansible failure, naming the path or the database |
+| `Deploy DEV` | the env file is missing, the port does not open, or the readiness endpoint names the wrong database | the Ansible failure, naming the path or the database |
+| `Deploy UAT` | the same, on `.111` | the Ansible failure |
 | `Record Promotion` | the promotion directory cannot be written | the mkdir/cp failure |
 
 ### Job `pipeline-prod`
@@ -162,7 +162,7 @@ re-gates the old code; the direct deploy above is the quick path.
 | `Verify Promotion` (UAT) | UAT is down, or is running a different image | "UAT is no longer running the tested image" |
 | `Verify Promotion` (age) | the record is older than `MAX_AGE_HOURS` | "the promotion record is N hours old, and the limit is M" |
 | `Manual Approval` | nobody approves within 12 hours | the build aborts; PROD is untouched |
-| `Deploy PROD` | the same as UAT, on `.105` | the Ansible failure |
+| `Deploy PROD` | the same as UAT, on `.112` | the Ansible failure |
 
 **The root-user gate** is enforced twice, and both checks are Trivy:
 
@@ -204,65 +204,89 @@ clean scan. The same rule the two scope scripts follow.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `ansible-playbook: not found` in the build | the Jenkins container was recreated — the tools are installed into the container, not baked into the image | re-run `scripts/install-jenkins-tools.sh` inside the container (it is idempotent) |
-| `Permission denied (publickey)` in the deploy stage | the SSH key is missing from the container | `podman cp ~/.ssh/id_rhai108_rsa jenkins:/var/jenkins_home/.ssh/` then `chmod 600` |
-| `Environment file ... does not exist` | the site has no env file | create it on the host — see the README, *One-time setup*. It is never sent from Jenkins |
+| `ansible-playbook: not found` in the build | the agent image was rebuilt without ansible | the tools are baked into `hku-jenkins-with-podman:latest` — rebuild it with `pipeline/ci/Containerfile.jenkins` |
+| `Permission denied (publickey)` in the deploy stage | the SSH key is missing from the agent's volume | `podman cp /etc/hku-ci/ssh/id_intranet_lab_rsa hku-jenkins:/var/jenkins_home/.ssh/` then `chmod 600` |
+| `Environment file ... does not exist` | the site has no env file | run `sites/<env>/install.sh` on the host — it creates it. The secrets never travel through Jenkins |
 | `is serving database "engg_intranet" but this site is configured for "engg_intranet_uat"` | the env file names the wrong database | fix `DB_NAME` in the site's env file and re-run |
-| `twirp error internal: Failed checking cybercenter to scanner compatibility` | the *other* project's Aqua console (the `aqua-demo` job) cannot reach `cybercenter5.aquasec.com` — this pipeline does not use it | on `.104`: `podman network reload` (a `firewall-cmd --reload` destroys podman's CNI chains) |
 | `unknown flag: --scanners` in a Trivy step | `trivy config` has no `--scanners` flag — it is an `image`/`fs` flag | remove `--scanners misconfig` from the `trivy config` call |
 | `BLOCKED: the runtime image runs as root` | the built image's `Config.User` is empty or `root` | add `USER <non-root>` to the runtime stage of the Containerfile, before `CMD` |
-| `Cannot connect to the Docker daemon` in a build step | `podman.socket` is not enabled, so the socket bind does not exist | on `.104`: `systemctl enable --now podman.socket`, then recreate the Jenkins container |
+| `Cannot connect to the Docker daemon` in a build step | `podman.socket` is not enabled, so the socket bind does not exist | on `.110`: `systemctl enable --now podman.socket`, then restart the controller |
+| `short-name resolution enforced but cannot prompt without a TTY` | RHEL 9 ships `short-name-mode = "enforcing"` | on `.110`: set `short-name-mode = "permissive"` in `/etc/containers/registries.conf` — `pipeline/ci/install-ci-host.sh` does this |
 | the build hangs at *Manual Approval* | that is what the gate does — but it is the **PROD** job that has the gate | approve or abort it in the Jenkins UI, on `pipeline-prod` |
 | `No UAT promotion has been recorded` | the PROD job found no record for that `PROMOTION_ID` | run the `pipeline-uat` job, or check `latest.env` under `/var/jenkins_home/promotions/intranet/` on the controller |
 | `the tag no longer points at the recorded digest` | somebody re-pushed that tag after the UAT test | re-run the UAT job, then promote the new record |
 | `UAT is no longer running the tested image` | the UAT job was re-run after the human tested it | test UAT again, then promote the newest record |
-| `Raw Scan Results directory ... has only N GB of storage` | the *other* project's Aqua console disk is full — this pipeline does not use it | `df -h` on `.104`, remove old tarballs, restart `aqua-web` |
-| `SMTP connection error while sending email` in the post stage | the mail account points at `127.0.0.1`, and `.104` has no relay | set the SMTP server to `systex.com.hk`, port `25`, no credentials — see *The notification* in section 2 |
-| `501 Bad sender address syntax` | the from address is not a real address | set *Jenkins Location → System Admin E-mail address* to `tim.wong@systex.com.hk` |
-| `535 ... authentication failed` | the mail account is trying to authenticate | clear the credentials on the mail account — the MX accepts the lab without authentication |
+| `403` from the crumb issuer right after the controller boots | the controller answers `/login` before it can serve authenticated API calls | wait 30 seconds and retry — `install-ci-host.sh` now waits for the crumb issuer, not for `/login` |
+| `MissingMethodException: setDenyAnonymousReadAccess()` | the bootstrap used the removed Jenkins API | `FullControlOnceLoggedInAuthorizationStrategy` has `setAllowAnonymousRead(boolean)` — rebuild the agent image and wipe `jenkins_data` |
 
 ## 7. The container recreated — what to redo
 
-The Jenkins container holds things that are **not** in the image:
+The controller's home is a **named volume** (`jenkins_data`), so the jobs, the
+build history, the credentials and the promotion records all survive a
+container recreate. So do the registry (`registry_data`) and the Trivy cache
+(`trivy-cache`).
 
-| Lost | How to restore |
-|---|---|
-| `ansible-playbook`, `python3` | `scripts/install-jenkins-tools.sh` (idempotent) |
-| the SSH key | `podman cp ~/.ssh/id_rhai108_rsa jenkins:/var/jenkins_home/.ssh/` |
-| the mcp-dr bare origin + git daemon | the mcp-dr repository's own `scripts/install-jenkins-tools.sh` |
+What does NOT survive is anything that was copied into the running container
+rather than into a volume. In this lab there is only one thing — the SSH key —
+and `pipeline/ci/install-ci-host.sh` puts it back:
 
-The registry (`registry_data`) and the Trivy cache (`trivy-cache`) are named
-volumes, so they survive a container recreate. The Jenkins **home**
-(`jenkins_data`) survives too — jobs, build history and credentials all come
-back, and so do the promotion records, which live under
-`/var/jenkins_home/promotions/intranet/`.
+```bash
+podman cp /etc/hku-ci/ssh/id_intranet_lab_rsa hku-jenkins:/var/jenkins_home/.ssh/
+```
+
+The `ansible-playbook` binary is **in the image**, not in the container, so it
+comes back on its own.
+
+To start completely from scratch — a fresh controller, a new admin password, a
+new SSH key:
+
+```bash
+systemctl stop hku-jenkins.service
+podman rm -f hku-jenkins
+podman volume rm -f jenkins_data
+rm -f /etc/hku-ci/jenkins.env /etc/hku-ci/admin-token.txt
+bash /root/hku-ci/install-ci-host.sh
+```
+
+The bootstrap runs on the first boot of a fresh `JENKINS_HOME`, so it will
+provision the security realm and the admin account again. The jobs are applied
+over the REST API by the same script, so they come back too.
 
 ## 8. The databases
 
-Both environments use one PostgreSQL instance, so the separation is enforced
-by roles and grants rather than by geography:
+Each environment has **its own PostgreSQL server**, on its own host, reached
+over the loopback address only:
 
-| | UAT | PROD |
-|---|---|---|
-| database | `engg_intranet_uat` | `engg_intranet` |
-| role | `engg_uat` | `engg_prod` |
-| source host | `192.168.147.104/32` | `192.168.147.105/32` |
+| | DEV | UAT | PROD |
+|---|---|---|---|
+| host | `192.168.147.110` | `192.168.147.111` | `192.168.147.112` |
+| container | `hku-postgres-dev` | `hku-postgres-uat` | `hku-postgres-prod` |
+| unit | `hku-postgres-dev.service` | `hku-postgres-uat.service` | `hku-postgres-prod.service` |
+| database | `engg_intranet_dev` | `engg_intranet_uat` | `engg_intranet` |
+| role | `engg_dev` | `engg_uat` | `engg_prod` |
+| listens at | `127.0.0.1:5432` | `127.0.0.1:5432` | `127.0.0.1:5432` |
 
-`CONNECT` is revoked from `PUBLIC` on both databases and granted only to the
-owning role. `pg_hba.conf` matches role, database and source host together,
-and every cross-environment combination is explicitly `reject`ed.
+There is **no shared data tier** any more: one server, one database, one role
+each. The separation is enforced by geography, not by grants — the UAT
+container physically cannot reach the PROD database, because there is no route
+to it.
 
-Check it from either host:
+The database credentials live in `/home/<user>/hku-intranet/db.env` (mode
+0600) on the site host, and the role that owns the database has its own
+password there. The application reads its own copy out of `env.list`, which
+the site installer derives from `db.env` — so the two files cannot disagree.
+
+Check it from the site host:
 
 ```bash
-# from .104 — allowed
-psql -h 192.168.147.103 -U engg_uat -d engg_intranet_uat
-# from .104 — rejected
-psql -h 192.168.147.103 -U engg_uat -d engg_intranet
+# on .111 — allowed
+podman exec hku-postgres-uat /usr/local/bin/psql -U engg_uat -d engg_intranet_uat
+# from anywhere on the LAN — unreachable
+psql -h 192.168.147.111 -U engg_uat -d engg_intranet_uat      # hangs, then refused
 ```
 
-The SQL that sets this up is in [`ansible/README.md`](ansible/README.md), under
-*One-time host setup — the database host*.
+The setup is in [`ansible/README.md`](ansible/README.md), under *One-time host
+setup — each site host*.
 
 ## 9. Where the pieces are
 
@@ -270,8 +294,10 @@ The SQL that sets this up is in [`ansible/README.md`](ansible/README.md), under
 |---|---|
 | the UAT pipeline | [`Jenkinsfile`](Jenkinsfile) |
 | the production pipeline | [`Jenkinsfile.prod`](Jenkinsfile.prod) |
+| the CI host installer | [`ci/install-ci-host.sh`](ci/install-ci-host.sh) — the CI host's own README is in [`ci/README.md`](ci/README.md) |
+| the site installers | [`../sites/`](../sites) — one bundle per environment, one script per host |
 | the promotion records | `/var/jenkins_home/promotions/intranet/` on the controller — `uat-<n>.env` and `latest.env` |
 | the deployment | [`ansible/`](ansible/) — [its own README](ansible/README.md) |
 | the picture | [`docs/diagrams/pipeline/`](docs/diagrams/pipeline/) |
 | the design | [`README.md`](README.md) |
-| the app | `git@192.168.147.52:hku/hku_intranet.git` |
+| the app | `https://github.com/MangoTim/hku-calendar.git` (branch `demo`) |

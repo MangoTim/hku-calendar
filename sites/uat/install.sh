@@ -15,9 +15,10 @@
 #   3. the directories the site needs
 #   4. the pipeline's SSH public key — so Ansible can drive the site
 #   5. the firewall rule for the site's port
-#   6. the environment file — the ONLY place the secrets live
-#   7. the site's OWN PostgreSQL container, with its own database and role
-#   8. the systemd unit that keeps that database running
+#   6. the site's own PostgreSQL credentials — the source of truth
+#   7. the environment file — the only place the secrets live
+#   8. the site's OWN PostgreSQL container, with its own database and role
+#   9. the systemd unit that keeps that database running
 #
 # What it deliberately does NOT do: it does not install the application.
 # The application is deployed by the pipeline (Ansible), and the image it
@@ -42,14 +43,10 @@ die() { echo "[install:${SITE_ROLE}] ERROR: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run this as root"
 
-# The host prerequisites, checked BEFORE anything is created, so a
-# missing one is reported here and not as a confusing failure later.
-#
-#   podman        the site's own PostgreSQL runs in a container
-#   python3.9    the Ansible inventory pins it as the interpreter
-#                (ansible-core >= 2.15 rejects the older 3.6 of RHEL 8)
-command -v podman >/dev/null 2>&1 || die "podman is not installed on this host"
-[ -x /usr/bin/python3.9 ] || die "/usr/bin/python3.9 is missing — the Ansible inventory pins it"
+# The inventory group name for this site: intranet_dev / intranet_uat /
+# intranet_prod. SITE_ROLE is upper case (it is a label), the group name is
+# not.
+SITE_TARGET="intranet_$(echo "${SITE_ROLE}" | tr '[:upper:]' '[:lower:]')"
 
 # ---------------------------------------------------------------------------
 # 0. The values. Everything else can be overridden from the environment.
@@ -57,27 +54,10 @@ command -v podman >/dev/null 2>&1 || die "podman is not installed on this host"
 SITE_HOST="${SITE_HOST:-$(hostname -I | awk '{print $1}')}"
 PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:14-alpine}"
 
-# The password for the application's database role. It is generated once and
-# then lives in exactly two files on this host, both mode 0600: the
-# environment file the application reads, and the database's own bootstrap
-# file. Set DB_PASSWORD in the environment to choose it yourself.
-DB_PASSWORD="${DB_PASSWORD:-}"
-if [ -z "${DB_PASSWORD}" ]; then
-    DB_PASSWORD="$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-32)"
-fi
-
-# The superuser of the site's own PostgreSQL. It never leaves this host.
-PG_PASSWORD="${PG_PASSWORD:-}"
-if [ -z "${PG_PASSWORD}" ]; then
-    PG_PASSWORD="$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-32)"
-fi
-
 # The cookie secret. The application REFUSES to start in production mode
-# without one.
+# without one. Set SSO_COOKIE_SECRET in the environment to choose it
+# yourself.
 SSO_COOKIE_SECRET="${SSO_COOKIE_SECRET:-}"
-if [ -z "${SSO_COOKIE_SECRET}" ]; then
-    SSO_COOKIE_SECRET="$(openssl rand -base64 48)"
-fi
 
 # ---------------------------------------------------------------------------
 # 1. The site's own user
@@ -94,7 +74,16 @@ loginctl enable-linger "${SITE_USER}"
 # ---------------------------------------------------------------------------
 # 2. The directories
 # ---------------------------------------------------------------------------
-install -d -m 0700 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}"
+# The home directory is 0755, not 0700. The site's own PostgreSQL container
+# binds ${SITE_HOME}/pg-init.d into itself, and the application container
+# binds ${SITE_HOME}/backups; both are opened by the CONTAINER's own user,
+# not as root on the host. A 0700 home directory cannot be traversed by the
+# mapped uid, and the containers die with "Permission denied".
+#
+# 0755 on the DIRECTORY is safe: the secrets inside it (env.list, db.env) are
+# 0600 and owned by the site user, and no container ever mounts them.
+install -d -m 0755 -o "${SITE_USER}" -g "${SITE_USER}" "/home/${SITE_USER}"
+install -d -m 0755 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}"
 install -d -m 0700 -o "${SITE_USER}" -g "${SITE_USER}" "/home/${SITE_USER}/.ssh"
 
 # The backups directory is 0777 on purpose: the container runs as uid 1000
@@ -130,49 +119,35 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. The environment file — the only place the secrets live
-# ---------------------------------------------------------------------------
-ENVFILE="${SITE_HOME}/env.list"
-if [ -f "${ENVFILE}" ]; then
-    log "${ENVFILE} already exists — keeping it (delete it first to regenerate)"
-else
-    sed -e "s|@PORT@|${SITE_PORT}|" \
-        -e "s|@DB_NAME@|${SITE_DB_NAME}|" \
-        -e "s|@DB_ROLE@|${SITE_DB_ROLE}|" \
-        -e "s|@DB_PASSWORD@|${DB_PASSWORD}|" \
-        -e "s|@SSO_COOKIE_SECRET@|${SSO_COOKIE_SECRET}|" \
-        -e "s|@AZURE_TENANT_ID@|${AZURE_TENANT_ID:-}|" \
-        -e "s|@AZURE_CLIENT_ID@|${AZURE_CLIENT_ID:-}|" \
-        -e "s|@AZURE_CLIENT_SECRET@|${AZURE_CLIENT_SECRET:-}|" \
-        -e "s|@SSO_REDIRECT_URI@|${SSO_REDIRECT_URI:-}|" \
-        -e "s|@COOKIE_SECURE@|${COOKIE_SECURE:-false}|" \
-        "${HERE}/env.list.template" > "${ENVFILE}"
-    chmod 0600 "${ENVFILE}"
-    chown "${SITE_USER}:${SITE_USER}" "${ENVFILE}"
-    log "wrote ${ENVFILE}"
-fi
-
-# ---------------------------------------------------------------------------
-# 6. The site's own PostgreSQL
+# 5. The site's own PostgreSQL credentials — THE SOURCE OF TRUTH
 #
-# A CONTAINER, not a native install: the hosts are not subscribed to a
-# RHEL repository, so `dnf install postgresql-server` cannot work. The same
-# image the pipeline already uses for its throwaway verify database is used
-# here.
+# db.env holds the superuser's password and the application's role's
+# password. It is created ONCE and every later run reads both values back
+# out of it, so the credentials can never drift away from the cluster they
+# initialised.
 #
-# The container listens on 127.0.0.1 ONLY. The application container runs on
-# the host network too, so DB_HOST=127.0.0.1 reaches it — and nothing on
-# the LAN can.
+# They used to drift: the script generated a fresh random password on every
+# run while the cluster kept the old one, and the second run failed with
+#
+#     psql: FATAL:  password authentication failed for user "dbadmin"
+#
+# The environment file (step 6) takes the application's password from here,
+# so the two files cannot disagree either.
 # ---------------------------------------------------------------------------
-install -d -m 0700 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}/pg-init.d"
-
-install -m 0755 -o "${SITE_USER}" -g "${SITE_USER}" \
-    "${HERE}/pg-init.d/10-init.sh" "${SITE_HOME}/pg-init.d/10-init.sh"
-
 PGENV="${SITE_HOME}/db.env"
+
 if [ -f "${PGENV}" ]; then
-    log "${PGENV} already exists — keeping it"
+    log "${PGENV} already exists — reading the credentials back out of it"
+    PG_PASSWORD="$(sed -n 's/^POSTGRES_PASSWORD=//p' "${PGENV}")"
+    DB_PASSWORD="$(sed -n 's/^APP_DB_PASSWORD=//p' "${PGENV}")"
+    [ -n "${PG_PASSWORD}" ] || die "${PGENV} has no POSTGRES_PASSWORD line"
+    [ -n "${DB_PASSWORD}" ]  || die "${PGENV} has no APP_DB_PASSWORD line"
 else
+    # The superuser of the site's own PostgreSQL. It never leaves this host.
+    PG_PASSWORD="${PG_PASSWORD:-$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-32)}"
+    # The password for the application's database role.
+    DB_PASSWORD="${DB_PASSWORD:-$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-32)}"
+
     cat > "${PGENV}" <<EOF
 # The site's own PostgreSQL bootstrap. Mode 0600, never leaves this host.
 POSTGRES_USER=dbadmin
@@ -186,6 +161,89 @@ EOF
     chown "${SITE_USER}:${SITE_USER}" "${PGENV}"
     log "wrote ${PGENV}"
 fi
+
+# ---------------------------------------------------------------------------
+# 6. The environment file — the only place the secrets live
+# ---------------------------------------------------------------------------
+ENVFILE="${SITE_HOME}/env.list"
+if [ -f "${ENVFILE}" ]; then
+    log "${ENVFILE} already exists — keeping it (delete it first to regenerate)"
+    # The application's password has to be the one the database was created
+    # with, so check it rather than assume it.
+    FILE_DB_PASSWORD="$(sed -n 's/^DB_PASSWORD=//p' "${ENVFILE}")"
+    if [ "${FILE_DB_PASSWORD}" != "${DB_PASSWORD}" ]; then
+        die "${ENVFILE} carries a different DB_PASSWORD than ${PGENV}.
+       The application would not be able to log in. Fix one of the two and
+       re-run; do not simply delete ${ENVFILE} — the Entra values in it are
+       hand-edited and would be lost."
+    fi
+else
+    [ -n "${SSO_COOKIE_SECRET}" ] || SSO_COOKIE_SECRET="$(openssl rand -base64 48)"
+    sed -e "s|@PORT@|${SITE_PORT}|" \
+        -e "s|@DB_NAME@|${SITE_DB_NAME}|" \
+        -e "s|@DB_ROLE@|${SITE_DB_ROLE}|" \
+        -e "s|@DB_PASSWORD@|${DB_PASSWORD}|" \
+        -e "s|@SSO_COOKIE_SECRET@|${SSO_COOKIE_SECRET}|" \
+        -e "s|@AZURE_TENANT_ID@|${AZURE_TENTANT_ID:-}|" \
+        -e "s|@AZURE_CLIENT_ID@|${AZURE_CLIENT_ID:-}|" \
+        -e "s|@AZURE_CLIENT_SECRET@|${AZURE_CLIENT_SECRET:-}|" \
+        -e "s|@SSO_REDIRECT_URI@|${SSO_REDIRECT_URI:-}|" \
+        -e "s|@COOKIE_SECURE@|${COOKIE_SECURE:-false}|" \
+        "${HERE}/env.list.template" > "${ENVFILE}"
+    chmod 0600 "${ENVFILE}"
+    chown "${SITE_USER}:${SITE_USER}" "${ENVFILE}"
+    log "wrote ${ENVFILE}"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. The site's own PostgreSQL
+#
+# A CONTAINER, not a native install: the hosts are not subscribed to a
+# RHEL repository, so `dnf install postgresql-server` cannot work. The same
+# image the pipeline already uses for its throwaway verify database is used
+# here.
+#
+# The container listens on 127.0.0.1 ONLY. The application container runs on
+# the host network too, so DB_HOST=127.0.0.1 reaches it — and nothing on
+# the LAN can.
+# ---------------------------------------------------------------------------
+install -d -m 0755 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}/pg-init.d"
+
+install -m 0755 -o "${SITE_USER}" -g "${SITE_USER}" \
+    "${HERE}/pg-init.d/10-init.sh" "${SITE_HOME}/pg-init.d/10-init.sh"
+
+# ---------------------------------------------------------------------------
+# SELinux. These hosts enforce SELinux, and a container process runs as
+# `container_t`, which may NOT read `user_home_t` — the label anything under
+# /home/<user> carries by default. The PostgreSQL container therefore could
+# not read its own init directory:
+#
+#     ls: can't open '/docker-entrypoint-initdb.d/': Permission denied
+#
+# The bind mount's SOURCE path is traversed by podman on the host, as root;
+# the container only sees the mounted directory itself, under the label the
+# mount carries. So the mounted directory has to be labelled
+# `container_file_t` — which is what the live PROD host does for its backups
+# directory.
+#
+# The `:z` option on the mount below asks podman to relabel the source at
+# mount time; the explicit rule below makes the label survive a restorecon
+# and makes the intent visible in `semanage fcontext -l`.
+# ---------------------------------------------------------------------------
+label_for_container() {
+    local path="$1"
+    if ! command -v semanage >/dev/null 2>&1; then
+        log "WARNING: semanage is not installed — cannot label ${path} for the container"
+        return 0
+    fi
+    semanage fcontext -a -t container_file_t "${path}(/.*)?" 2>/dev/null \
+        || semanage fcontext -m -t container_file_t "${path}(/.*)?" \
+        || log "WARNING: could not label ${path}"
+    restorecon -R "${path}" || true
+}
+
+label_for_container "${SITE_HOME}/pg-init.d"
+label_for_container "${SITE_HOME}/backups"
 
 UNIT="/etc/systemd/system/${SITE_PG_CONTAINER}.service"
 cat > "${UNIT}" <<EOF
@@ -203,12 +261,13 @@ TimeoutStartSec=120
 # --network host   the database is reached over 127.0.0.1
 # listen_addresses the server binds the LOOPBACK address only, so nothing on
 #                  the LAN can reach the database even with a password
-# :ro              the init scripts are read-only
+# :ro,z            the init scripts are read-only, and :z asks podman to
+#                  relabel the source for the container (SELinux)
 ExecStartPre=-/usr/bin/podman rm -f ${SITE_PG_CONTAINER}
 ExecStart=/usr/bin/podman run --rm --name ${SITE_PG_CONTAINER} --network host \
   --env-file ${PGENV} \
   -v ${SITE_PG_VOLUME}:/var/lib/postgresql/data \
-  -v ${SITE_HOME}/pg-init.d:/docker-entrypoint-initdb.d:ro \
+  -v ${SITE_HOME}/pg-init.d:/docker-entrypoint-initdb.d:ro,z \
   ${PG_IMAGE} \
   postgres -c listen_addresses=127.0.0.1 -c port=5432
 ExecStop=/usr/bin/podman stop -t 15 ${SITE_PG_CONTAINER}
@@ -240,21 +299,33 @@ fi
 # The role and the database are created by the init script on FIRST start.
 # On a volume that already holds a cluster the init scripts do not run
 # again, so create anything that is missing now.
+#
 # The password has to be passed explicitly: pg_hba.conf demands
-# scram-sha-256 for local connections, and `podman exec` does not
-# inherit POSTGRES_PASSWORD as PGPASSWORD.
+# scram-sha-256 for local connections, and `podman exec` does not inherit
+# POSTGRES_PASSWORD as PGPASSWORD.
+#
+# This is NOT allowed to fail quietly. A role that was never created shows
+# up much later as a container that will not start, and "the role might be
+# missing" is not a state this script should leave behind.
 podman exec -e PGPASSWORD="${PG_PASSWORD}" "${SITE_PG_CONTAINER}" \
     /usr/local/bin/psql -v ON_ERROR_STOP=1 \
     --username dbadmin --dbname postgres \
-    -v app_role="${SITE_DB_ROLE}" -v app_pw="${DB_PASSWORD}" -v app_db="${SITE_DB_NAME}" <<'EOSQL' || true
+    -v app_role="${SITE_DB_ROLE}" -v app_pw="${DB_PASSWORD}" -v app_db="${SITE_DB_NAME}" <<'EOSQL'
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'app_role', :'app_pw')
   WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_role') \gexec
 SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_role')
   WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'app_db') \gexec
 EOSQL
 
+# Prove that the application's own role can log in with the password that
+# is in the environment file. This is the exact login the application makes.
+podman exec -e PGPASSWORD="${DB_PASSWORD}" "${SITE_PG_CONTAINER}" \
+    /usr/local/bin/psql --username "${SITE_DB_ROLE}" --dbname "${SITE_DB_NAME}" \
+    -c 'SELECT current_database(), current_user;' \
+    || die "the role ${SITE_DB_ROLE} cannot log in to ${SITE_DB_NAME}"
+
 # ---------------------------------------------------------------------------
-# 7. What is left for the pipeline
+# 8. What is left for the pipeline
 # ---------------------------------------------------------------------------
 cat <<EOF
 
@@ -273,11 +344,11 @@ image it built and scanned. The next step is to run the pipeline's deploy
 stage for this site:
 
     ansible-playbook -i inventory.ini deploy.yml \
-        -e intranet_target=intranet_${SITE_ROLE} \
+        -e intranet_target=${SITE_TARGET} \
         -e intranet_image=<registry>/hku-intranet:<tag>
 
 Check the database before that:
 
     podman exec ${SITE_PG_CONTAINER} /usr/local/bin/psql \
-        --username dbadmin --dbname ${SITE_DB_NAME} -c '\l'
+        --username ${SITE_DB_ROLE} --dbname ${SITE_DB_NAME} -c '\l'
 EOF

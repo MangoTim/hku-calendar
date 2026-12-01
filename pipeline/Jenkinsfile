@@ -627,7 +627,7 @@ pipeline {
         // container and from a developer machine. The Jenkins container's HOME
         // is /home/server, not JENKINS_HOME, so the "~" in ansible.cfg would
         // not resolve — the deploy stages export ANSIBLE_PRIVATE_KEY_FILE.
-        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_rhai108_rsa'
+        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_intranet_lab_rsa'
 
         // Where the promotion record is written. JENKINS_HOME lives in the
         // jenkins_data volume, so a record survives a container recreate —

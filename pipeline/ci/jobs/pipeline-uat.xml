@@ -1,0 +1,85 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  The UAT job of the INDEPENDENT lab (192.168.147.110).
+
+  It is the job that a push to the `demo` branch starts:
+
+      SCM         Git | https://github.com/MangoTim/hku-calendar.git
+      Branch      */demo
+      Credentials NONE — the repository is public on GitHub
+      Script Path pipeline/Jenkinsfile
+
+  The Script Path points INTO pipeline/ because the repository root is the
+  APPLICATION: this one repository carries both halves.
+
+  The trigger is pollSCM, not a webhook. The controller's only public
+  address is an ephemeral tunnel whose hostname changes on every restart,
+  so there is nothing stable for a webhook to post to. pollSCM is a CORE
+  Jenkins trigger — nothing to install, nothing to renew.
+
+  The job config is applied by pipeline/ci/install-ci-host.sh with the
+  REST API (POST /createItem), so the controller comes up with the job
+  already there and nobody has to click through the UI.
+-->
+<flow-definition>
+  <actions>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobAction/>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+      <jobProperties>
+        <string>org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty</string>
+        <string>jenkins.model.BuildDiscarderProperty</string>
+      </jobProperties>
+      <triggers>
+        <string>hudson.triggers.SCMTrigger</string>
+      </triggers>
+      <parameters/>
+      <options/>
+    </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+  </actions>
+  <description>HKU ENGG Intranet, UAT job of the independent lab: code scan, build, push to the registry on .110:8082, image scan, deploy DEV (.110:8096 / engg_intranet_dev), deploy UAT (.111:8097 / engg_intranet_uat), record the promotion. Production is deployed by the separate pipeline-prod job, which a human starts.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <jenkins.model.BuildDiscarderProperty>
+      <strategy class="hudson.tasks.LogRotator">
+        <daysToKeep>-1</daysToKeep>
+        <numToKeep>10</numToKeep>
+        <artifactDaysToKeep>-1</artifactDaysToKeep>
+        <artifactNumToKeep>-1</artifactNumToKeep>
+        <removeLastBuild>false</removeLastBuild>
+      </strategy>
+    </jenkins.model.BuildDiscarderProperty>
+    <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+      <abortPrevious>false</abortPrevious>
+    </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+    <org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+      <triggers>
+        <hudson.triggers.SCMTrigger>
+          <spec>H/5 * * * *</spec>
+          <ignorePostCommitHooks>false</ignorePostCommitHooks>
+        </hudson.triggers.SCMTrigger>
+      </triggers>
+    </org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition">
+    <scm class="hudson.plugins.git.GitSCM">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>https://github.com/MangoTim/hku-calendar.git</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/demo</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>pipeline/Jenkinsfile</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>
