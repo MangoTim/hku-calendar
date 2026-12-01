@@ -26,7 +26,7 @@ one-time host setup. This file is the day-two document.
 | PROD site | `http://192.168.147.112:8093` |
 | databases | **one per host**, on `127.0.0.1:5432` — `engg_intranet_dev`, `engg_intranet_uat`, `engg_intranet` |
 | pipeline repo | `https://github.com/MangoTim/hku-calendar.git`, branch `demo` (public — no credential) |
-| application repo | the same repository, pinned at the tag `demo-v1.0.0` |
+| application repo | the same repository, pinned at the tag `demo-v1.0.1` |
 
 ## 2. Running a build
 
@@ -36,7 +36,7 @@ one-time host setup. This file is the day-two document.
 2. Pick the job **`pipeline-uat`**.
 3. *Build Now*. The job checks out the `demo` branch of
    `MangoTim/hku-calendar` and clones the application at the pinned ref
-   (`APP_REF`, currently the tag `demo-v1.0.0`).
+   (`APP_REF`, currently the tag `demo-v1.0.1`).
 
    A push to `demo` starts the same run without the button — the job's
    `pollSCM` trigger notices within five minutes.

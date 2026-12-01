@@ -255,6 +255,19 @@ Restart=always
 RestartSec=10
 TimeoutStartSec=300
 
+# --security-opt    label=disable turns off SELinux labelling for the
+#                   agent container. The agent runs as root and drives the
+#                   HOST's rootful podman through /run/podman/podman.sock,
+#                   whose label is var_run_t. A container process is
+#                   container_t, and container_t may not connect to a
+#                   var_run_t socket: the agent would then see
+#                   'dial unix /var/run/docker.sock: connect: permission
+#                   denied' and every build would die in its first stage.
+#                   This is the exact recipe the working controller on
+#                   .104 uses -- 'podman inspect jenkins' there reports
+#                   HostConfig.SecurityOpt = ["label=disable"]. Relabelling
+#                   the socket instead does NOT work: the denial is on the
+#                   connecting process, not on the socket's own label.
 # --network host   the agent shares the host's network, so the scan
 #                  containers reach the registry and the Trivy database
 #                  registry without any port mapping
@@ -267,6 +280,7 @@ ExecStartPre=-/usr/bin/podman rm -f ${JENKINS_CONTAINER}
 ExecStart=/usr/bin/podman run --rm --name ${JENKINS_CONTAINER} \\
   --network host \\
   --user root \\
+  --security-opt label=disable \\
   --env-file ${ENV_FILE} \\
   -v jenkins_data:/var/jenkins_home \\
   -v /run/podman/podman.sock:/var/run/docker.sock \\

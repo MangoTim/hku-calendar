@@ -612,15 +612,23 @@ pipeline {
         // of it, and this branch is the whole of it.
         //
         // APP_REF pins the exact commit the pipeline builds. It must be a TAG
-        // (demo-v1.0.0) or a full commit SHA — never a branch name. A branch
+        // (demo-v1.0.1) or a full commit SHA — never a branch name. A branch
         // moves under you, and "the artefact is exactly the commit named
         // here" would be a lie. The 'Fetch App Source' stage refuses to run
         // if this is a branch, so the pin cannot be lost by accident.
         //
         // Move it forward deliberately: that is the record of what was
         // promoted to PROD.
+        //
+        // demo-v1.0.1 carries the react-router-dom bump from 7.18.4 to
+        // 7.18.7. The Code Scan gate caught two HIGH advisories on
+        // react-router < 7.18.5 (GHSA-2rq8-3rm6-2w8f, an unauthenticated
+        // DoS in the SSR route manifest, and GHSA-qhgm-jj2j-75wj, prototype
+        // pollution in the vendored turbo-stream deserializer). The tag
+        // moved rather than the old one being rewritten, so the record of
+        // what demo-v1.0.0 was stays intact.
         APP_REPO = 'https://github.com/MangoTim/hku-calendar.git'
-        APP_REF  = 'demo-v1.0.0'
+        APP_REF  = 'demo-v1.0.1'
 
         // The controller's SSH key for Ansible. The path is relative to the
         // CONTROLLER's home, so the same inventory works from the Jenkins
@@ -928,9 +936,19 @@ pipeline {
                         # $1 label, $2 lockfile, $3 audit json, $4 report file,
                         # $5 extra flags (may be empty — hence ${5:-}, the
                         # shell runs with `set -u`)
+                        #
+                        # The exit status is captured with `|| rc=$?` and NOT
+                        # with a plain `rc=$?` on the next line. Jenkins runs
+                        # every `sh` step under `set -e`, so a plain
+                        # `rc=$?` is never reached: the shell aborts the
+                        # moment the script exits non-zero, the report is
+                        # never printed and the console shows a bare
+                        # "script returned exit code 1" with no reason.
+                        # Every other gate in this file already uses the
+                        # `|| VAR=$?` form.
+                        rc=0
                         python3 pipeline/scripts/audit_scope.py "$2" "$3" \
-                            --level high --label "$1" ${5:-} > "$4" 2>&1
-                        rc=$?
+                            --level high --label "$1" ${5:-} > "$4" 2>&1 || rc=$?
                         cat "$4"
                         if [ "$rc" -eq 2 ]; then
                             echo "BLOCKED: the dependency audit for $1 could not be verified — see $4"
@@ -1837,9 +1855,9 @@ UAT_DB=${env.UAT_DB}
                     <p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>)</p>
                     <p><b>PROD</b>: not touched. This job never deploys to production.</p>
                     <p><b>Next step</b>: test UAT. When it passes, start the <code>pipeline-prod</code> job to promote these exact bytes — the promotion record is <code>${env.PROMOTION_FILE}</code>.</p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
-                       Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    <p>Reports: <a href=\"${env.BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
+                       Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                       Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,
                 mimeType: 'text/html',
                 to: 'tim.wong@systex.com.hk'
@@ -1852,9 +1870,9 @@ UAT_DB=${env.UAT_DB}
                 body: """<h2>HKU ENGG Intranet — CI/CD — UAT Build #${BUILD_NUMBER} FAILED</h2>
                     <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
                     <p>Check the console for the failure stage. This job only ever touches UAT, so nothing was deployed to UAT and nothing was deployed to production.</p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
-                       Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    <p>Reports: <a href=\"${env.BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
+                       Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                       Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,
                 mimeType: 'text/html',
                 attachLog: true,

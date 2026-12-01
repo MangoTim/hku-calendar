@@ -450,8 +450,8 @@ The SAME tag and the SAME digest that passed the UAT check will be deployed to p
                     <p>UAT build: <a href=\"${env.UAT_BUILD_URL}\">#${env.UAT_BUILD_NUMBER}</a> (recorded ${env.CREATED_AT})</p>
                     <p><b>PROD</b>: <a href=\"http://${PROD_HOST}:${PROD_PORT}/\">http://${PROD_HOST}:${PROD_PORT}/</a> (database <code>${PROD_DB}</code>)</p>
                     <p>The same tag and the same digest that were tested on UAT — promoted unchanged.</p>
-                    <p>Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    <p>Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                       Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,
                 mimeType: 'text/html',
                 to: 'tim.wong@systex.com.hk'
@@ -464,8 +464,8 @@ The SAME tag and the SAME digest that passed the UAT check will be deployed to p
                 body: """<h2>HKU ENGG Intranet — CI/CD — PROD promotion #${BUILD_NUMBER} FAILED</h2>
                     <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
                     <p>Check the console for the failing stage. If it stopped before <b>Deploy PROD</b>, nothing was deployed to production. If it stopped inside <b>Deploy PROD</b>, check the Ansible output and the site itself.</p>
-                    <p>Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    <p>Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                       Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
                 """,
                 mimeType: 'text/html',
                 attachLog: true,

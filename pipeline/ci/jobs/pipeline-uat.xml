@@ -6,7 +6,7 @@
 
       SCM         Git | https://github.com/MangoTim/hku-calendar.git
       Branch      */demo
-      Credentials NONE — the repository is public on GitHub
+      Credentials NONE - the repository is public on GitHub
       Script Path pipeline/Jenkinsfile
 
   The Script Path points INTO pipeline/ because the repository root is the
@@ -15,7 +15,7 @@
   The trigger is pollSCM, not a webhook. The controller's only public
   address is an ephemeral tunnel whose hostname changes on every restart,
   so there is nothing stable for a webhook to post to. pollSCM is a CORE
-  Jenkins trigger — nothing to install, nothing to renew.
+  Jenkins trigger - nothing to install, nothing to renew.
 
   The job config is applied by pipeline/ci/install-ci-host.sh with the
   REST API (POST /createItem), so the controller comes up with the job

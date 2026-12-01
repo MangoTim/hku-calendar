@@ -8,12 +8,12 @@
 
       SCM         Git | https://github.com/MangoTim/hku-calendar.git
       Branch      */demo
-      Credentials NONE — the repository is public on GitHub
+      Credentials NONE - the repository is public on GitHub
       Script Path pipeline/Jenkinsfile.prod
 
   The two parameters are declared HERE as well as in the `parameters` block
   of the Jenkinsfile, so /buildWithParameters works from the very first
-  run — before the pipeline has ever run and created them.
+  run - before the pipeline has ever run and created them.
 -->
 <flow-definition>
   <actions>
@@ -50,7 +50,7 @@
       <parameterDefinitions>
         <hudson.model.StringParameterDefinition>
           <name>PROMOTION_ID</name>
-          <description>Which UAT run to promote — "latest", or "uat-&lt;build number&gt;".</description>
+          <description>Which UAT run to promote: "latest", or "uat-&lt;build number&gt;".</description>
           <defaultValue>latest</defaultValue>
           <trim>false</trim>
         </hudson.model.StringParameterDefinition>
