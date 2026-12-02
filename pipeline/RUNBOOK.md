@@ -87,6 +87,12 @@ The **from** address must look like a real address or the MX refuses it with
 and the `@systex.com.hk` suffix, so **Manage Jenkins → System → Jenkins
 Location → System Admin E-mail address** must be `tim.wong@systex.com.hk`.
 
+`pipeline/ci/install-ci-host.sh` sets all of this — the SMTP relay and the
+admin address — on every run, so a controller installed by the script and one
+that was set up by hand end up the same. It also sets the **Jenkins Location
+URL**, which is what puts `BUILD_URL` in the build's environment; without it a
+`pollSCM` build has no `BUILD_URL` at all and dies in its first `sh` step.
+
 ## 3. Checking a site
 
 ```bash
@@ -218,6 +224,11 @@ clean scan. The same rule the two scope scripts follow.
 | `UAT is no longer running the tested image` | the UAT job was re-run after the human tested it | test UAT again, then promote the newest record |
 | `403` from the crumb issuer right after the controller boots | the controller answers `/login` before it can serve authenticated API calls | wait 30 seconds and retry — `install-ci-host.sh` now waits for the crumb issuer, not for `/login` |
 | `MissingMethodException: setDenyAnonymousReadAccess()` | the bootstrap used the removed Jenkins API | `FullControlOnceLoggedInAuthorizationStrategy` has `setAllowAnonymousRead(boolean)` — rebuild the agent image and wipe `jenkins_data` |
+| `script.sh.copy: 20: BUILD_URL: parameter not set` | the controller has no **Jenkins Location URL**. Jenkins then falls back to the URL of the request that started the build — and a `pollSCM` timer has no request, so `BUILD_URL` is missing from the build's environment snapshot and every `sh` step runs under `set -eux` | set it to `http://192.168.147.110:8081/` (Manage Jenkins → System → Jenkins Location). `install-ci-host.sh` now sets it on every run |
+| `SMTP connection error` from the `emailext` step | the Extended Email Publisher is still pointing at `localhost:25` | set the relay to `systex.com.hk:25`, no credentials, no TLS, and the **System Admin E-mail address** to `tim.wong@systex.com.hk` — a bare name is refused by the MX with `501 Bad sender address syntax`. `install-ci-host.sh` now sets both |
+| the deploy stage fails with `connection refused` or a timeout, and the registry is healthy | **another machine on the LAN also answers for the CI host's address**, so the site resolves the registry to the wrong machine about half the time | on the site host: `arping -I ens192 -c 3 192.168.147.110` — more than one MAC means a contested address. `hku-ci-host-pin.service` (from `sites/<env>/ci-host-pin.sh`) pins the entry to the machine that actually serves the registry |
+| the build sits in *Deploy UAT* for ever | the Ansible SSH channel died half-way and never returned | the pull now has a timeout and a retry, so it fails and moves on. If it hangs again, check the deploy stage's own output — the controller's console is the only place it shows |
+| `ssh` to `.110` returns `Connection refused` now and then | the same contested address: the traffic from the corporate side lands on the wrong machine | the site hosts are unaffected (they pin the entry); for a machine outside the lab, retry, or give the CI host an address nothing else claims |
 
 ## 7. The container recreated — what to redo
 

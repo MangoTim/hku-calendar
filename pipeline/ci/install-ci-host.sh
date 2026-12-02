@@ -46,6 +46,24 @@ KEY_NAME="id_intranet_lab_rsa"
 JENKINS_URL="http://127.0.0.1:${JENKINS_PORT}"
 REGISTRY_URL="http://127.0.0.1:${REGISTRY_PORT}"
 
+# The URL a HUMAN uses to reach the controller. It is also the Jenkins
+# LOCATION URL, and it has to be the LAN address and not 127.0.0.1 — see
+# section 12.
+JENKINS_PUBLIC_URL="http://${CI_HOST}:${JENKINS_PORT}/"
+
+# The controller's own mail settings. The Extended Email Publisher defaults
+# to localhost:25, and there is no local relay, so every `emailext` step
+# fails until these are set. Override them for another site:
+#
+#     SMTP_SERVER=mail.example.com SMTP_PORT=587 bash install-ci-host.sh
+SMTP_SERVER="${SMTP_SERVER:-systex.com.hk}"
+SMTP_PORT="${SMTP_PORT:-25}"
+
+# The address the controller sends its mail FROM. The mail server rejects a
+# bare name with "501 Bad sender address syntax", so it has to be a full
+# address. It is also the "System Admin E-mail address" in the controller.
+JENKINS_ADMIN_MAIL="${JENKINS_ADMIN_MAIL:-tim.wong@systex.com.hk}"
+
 log() { echo "[ci-host] $*"; }
 die() { echo "[ci-host] ERROR: $*" >&2; exit 1; }
 
@@ -513,16 +531,115 @@ apply_job pipeline-uat  "${HERE}/jobs/pipeline-uat.xml"
 apply_job pipeline-prod "${HERE}/jobs/pipeline-prod.xml"
 
 # ---------------------------------------------------------------------------
-# 12. What is left
+# 12. The controller's own settings
+#
+# Two settings have to be right before the pipeline can reach the end of a
+# build, and neither of them is set by a fresh controller:
+#
+#   * THE JENKINS LOCATION URL. Without it Jenkins falls back to the URL of
+#     whatever request started the build — and a pollSCM timer has no
+#     request at all. The build's environment snapshot is taken at build
+#     start, so BUILD_URL is simply MISSING from it, and every `sh` step
+#     runs under `set -eux`:
+#
+#         script.sh.copy: 20: BUILD_URL: parameter not set
+#
+#     It also breaks every link in the notification emails, because they
+#     are built from ${env.BUILD_URL}.
+#
+#   * THE MAIL RELAY. The Extended Email Publisher defaults to
+#     localhost:25, and there is no local relay on this host, so every
+#     `emailext` step fails with "SMTP connection error" — and those steps
+#     are what tell anyone that the build passed.
+#
+# Both are set through the script console, so a controller that was set up
+# by hand and a controller that was installed by this script end up the
+# same. The script console is used rather than writing the XML into
+# JENKINS_HOME, because the controller has that XML open and would
+# overwrite it on the next save.
+# ---------------------------------------------------------------------------
+ADMIN_USER="$(sed -n 's/^JENKINS_ADMIN_USER=//p' "${ENV_FILE}")"
+ADMIN_PASSWORD="$(sed -n 's/^JENKINS_ADMIN_PASSWORD=//p' "${ENV_FILE}")"
+
+CONFIG_CRUMB="$(curl -fsS -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
+    -u "${ADMIN_USER}:${ADMIN_PASSWORD}" \
+    "${JENKINS_URL}/crumbIssuer/api/json" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["crumbRequestField"]+":"+d["crumb"])')"
+
+CONTROLLER_SETTINGS="$(mktemp /tmp/hku-controller-settings.XXXXXX.groovy)"
+trap 'rm -f "${COOKIE_JAR}" "${CONTROLLER_SETTINGS}"' EXIT
+
+cat > "${CONTROLLER_SETTINGS}" <<'GROOVY'
+import jenkins.model.Jenkins
+import jenkins.model.JenkinsLocationConfiguration
+
+def url         = args[0]
+def adminMail   = args[1]
+def smtpServer  = args[2]
+def smtpPort    = args[3]
+
+// ---- the location URL, and the address the controller sends mail from ----
+def loc = JenkinsLocationConfiguration.get()
+loc.setUrl(url)
+if (adminMail) {
+    loc.setAdminAddress(adminMail)
+}
+loc.save()
+println("[hku-ci] jenkins location url = ${loc.getUrl()}")
+println("[hku-ci] admin address        = ${loc.getAdminAddress()}")
+
+// ---- the SMTP relay ----
+//
+// The descriptor is what holds the SMTP settings. It is written to
+// JENKINS_HOME on the first save, which is what creates
+// hudson.plugins.emailext.ExtendedEmailPublisher.xml — the file that is
+// MISSING on a controller where the mail settings were never touched, and
+// whose absence is why `emailext` falls back to localhost:25.
+try {
+    def mailer = Jenkins.get().getDescriptorByType(
+        hudson.plugins.emailext.ExtendedEmailPublisher.DescriptorImpl.class)
+    mailer.setSmtpServer(smtpServer)
+    mailer.setSmtpPort(smtpPort)
+    mailer.setUseSsl(false)
+    mailer.setRequireTls(false)
+    mailer.setUsername('')
+    mailer.setPassword('')
+    mailer.save()
+    println("[hku-ci] smtp                 = ${smtpServer}:${smtpPort} (no auth, no TLS)")
+} catch (Throwable t) {
+    // The plugin is in plugins.txt, but a controller that was provisioned
+    // without it must not stop the installer here.
+    println("[hku-ci] WARNING: the Extended Email Publisher is not available: ${t}")
+}
+GROOVY
+
+curl -fsS -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
+    -u "${ADMIN_USER}:${ADMIN_PASSWORD}" \
+    -H "${CONFIG_CRUMB}" \
+    -X POST "${JENKINS_URL}/scriptText" \
+    --data-urlencode "script@${CONTROLLER_SETTINGS}" \
+    --data-urlencode "args=${JENKINS_PUBLIC_URL}" \
+    --data-urlencode "args=${JENKINS_ADMIN_MAIL}" \
+    --data-urlencode "args=${SMTP_SERVER}" \
+    --data-urlencode "args=${SMTP_PORT}" \
+    | sed 's/^/  /'
+
+log "the controller's location URL and mail relay are set"
+
+# ---------------------------------------------------------------------------
+# 13. What is left
 # ---------------------------------------------------------------------------
 cat <<EOF
 
 The CI host ${CI_HOST} is ready.
 
-  jenkins      ${JENKINS_URL}   (admin / the password in ${ENV_FILE})
+  jenkins      ${JENKINS_PUBLIC_URL}   (admin / the password in ${ENV_FILE})
   registry     ${REGISTRY_URL}
   podman.sock  enabled — the agent drives the host's podman through it
   volumes      registry_data, jenkins_data, trivy-cache
+
+  location     ${JENKINS_PUBLIC_URL} — without it a pollSCM build has no BUILD_URL
+  mail         ${SMTP_SERVER}:${SMTP_PORT}, from ${JENKINS_ADMIN_MAIL}
 
   job pipeline-uat   a push to the \`demo\` branch starts it (pollSCM, every 5 min)
   job pipeline-prod  no trigger — a human starts it after the UAT test
