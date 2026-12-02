@@ -118,6 +118,22 @@
 
 # ----- The image ------------------------------------------------------------
 
+# The registry lives on the CI host, and the CI host is the busiest machine
+# in the lab: every stage of the pipeline starts and stops containers there,
+# and netavark rewrites the host's firewall rules each time. In that window a
+# site that is pulling the image gets "connection refused" even though the
+# registry itself is perfectly healthy — the pull dies part way through and
+# the pipeline reports a failure that has nothing to do with the artifact.
+#
+# So the pull is RETRIED. A refused connection is a transient condition, not
+# a broken deployment, and the retry is what makes the difference between a
+# flaky network and a failed build.
+#
+# `async` + `poll` is the other half of the fix. Without it a command that
+# hangs holds the whole pipeline open forever: when the pull died, the SSH
+# channel stayed half-open, the playbook never returned, and the build sat
+# in "Deploy UAT" indefinitely instead of failing. With a hard timeout the
+# remote command is killed and the playbook moves on to the retry.
 - name: Pull the image from the registry
   ansible.builtin.command:
     cmd: >-
@@ -127,6 +143,11 @@
     XDG_RUNTIME_DIR: "{{ intranet_xdg_runtime_dir }}"
   register: intranet_pull
   changed_when: "'Downloaded' in intranet_pull.stdout or 'Copying blob' in intranet_pull.stdout"
+  until: intranet_pull.rc == 0
+  retries: 6
+  delay: 15
+  async: 900
+  poll: 15
 
 # ----- The service ----------------------------------------------------------
 

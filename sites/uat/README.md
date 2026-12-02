@@ -18,6 +18,8 @@ deploy the application into it.
     pg-init.d/           the database's first-boot script.
     pipeline_ssh.pub     the pipeline's public key, so Ansible can drive
                          this host.
+    ci-host-pin.sh       keeps the CI host's ARP entry pointing at the CI
+                         host. See "The CI host" below.
 
 ## Install
 
@@ -28,6 +30,29 @@ the SSH key, opens the port, writes the environment file, and starts this
 host's own PostgreSQL container with its own database and its own role.
 
 It is idempotent — run it again and it changes only what it has to.
+
+## The CI host
+
+The site pulls its image from the CI host, so it has to be able to reach
+that address. On a LAN where a SECOND machine also answers for the CI
+host's address, the kernel keeps whichever ARP reply arrived last — and
+roughly half the time that is the wrong machine. The pull then fails with a
+refused or timed out connection, and the pipeline reports a failure that
+has nothing to do with the image.
+
+`ci-host-pin.sh` asks the LAN who answers, tries each of them until one
+actually serves the registry, and pins the neighbour entry to that one. It
+runs at every boot as `hku-ci-host-pin.service`, and it re-learns the
+address if the CI host is ever rebuilt.
+
+Check it:
+
+    systemctl status hku-ci-host-pin.service
+    ip neigh show <CI_HOST>
+
+Remove `CI_HOST` from `site.conf` and nothing is installed — a site on a
+LAN without the conflict never needs it.
+
 
 ## After the install
 

@@ -90,7 +90,19 @@ install -d -m 0700 -o "${SITE_USER}" -g "${SITE_USER}" "/home/${SITE_USER}/.ssh"
 # (`bun`), and under rootless podman that uid is mapped into a subuid range,
 # so the host directory has to be writable by the mapped user, which the
 # deploy user is not.
-install -d -m 0777 "${SITE_HOME}/backups"
+#
+# It must ALSO be owned by the site user. The systemd unit mounts it with
+# `:z`, and podman relabels the source with lsetxattr(security.selinux) —
+# an unprivileged process may only do that on a file it owns. A
+# root-owned directory fails with
+#
+#     Error: lsetxattr(label=system_u:object_r:container_file_t:s0) \
+#          /home/<user>/hku-intranet/backups: operation not permitted
+#
+# and the site never starts. The directory is created as root here, so the
+# ownership has to be set explicitly.
+install -d -m 0777 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}/backups"
+chown "${SITE_USER}:${SITE_USER}" "${SITE_HOME}/backups"
 
 # ---------------------------------------------------------------------------
 # 3. The pipeline's SSH key
@@ -325,7 +337,55 @@ podman exec -e PGPASSWORD="${DB_PASSWORD}" "${SITE_PG_CONTAINER}" \
     || die "the role ${SITE_DB_ROLE} cannot log in to ${SITE_DB_NAME}"
 
 # ---------------------------------------------------------------------------
-# 8. What is left for the pipeline
+# 8. The CI host's ARP entry
+#
+# The site pulls its image from the CI host, so it has to be able to reach
+# that address. On a LAN where a SECOND machine also answers for the CI
+# host's address, the kernel keeps whichever ARP reply arrived last — and
+# roughly half the time that is the wrong machine. The pull then fails with
+# a refused or timed out connection, and the pipeline blames the registry.
+#
+# ci-host-pin.sh asks the LAN who answers for the CI host and keeps the one
+# that actually serves the registry, so the pull is deterministic. It is
+# installed as a systemd unit and runs at every boot.
+#
+# This is optional: without CI_HOST in site.conf nothing is installed, and a
+# site on a LAN without the conflict never needs it.
+# ---------------------------------------------------------------------------
+if [ -n "${CI_HOST:-}" ]; then
+    install -m 0755 "${HERE}/ci-host-pin.sh" /usr/local/sbin/hku-ci-host-pin
+
+    cat > /etc/systemd/system/hku-ci-host-pin.service <<EOF
+[Unit]
+Description=Pin the CI host's ARP entry (${CI_HOST})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=CI_HOST=${CI_HOST}
+Environment=CI_REGISTRY_PORT=${CI_REGISTRY_PORT:-8082}
+Environment=CI_INTERFACE=${CI_INTERFACE:-ens192}
+ExecStart=/usr/local/sbin/hku-ci-host-pin
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable hku-ci-host-pin.service >/dev/null
+    systemctl restart hku-ci-host-pin.service \
+        || log "WARNING: the CI host could not be pinned yet — check hku-ci-host-pin.service"
+    log "the CI host's ARP entry is pinned (${CI_HOST})"
+else
+    log "no CI_HOST in site.conf — no ARP pin was installed"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. What is left for the pipeline
 # ---------------------------------------------------------------------------
 cat <<EOF
 

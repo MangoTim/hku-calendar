@@ -90,7 +90,19 @@ install -d -m 0700 -o "${SITE_USER}" -g "${SITE_USER}" "/home/${SITE_USER}/.ssh"
 # (`bun`), and under rootless podman that uid is mapped into a subuid range,
 # so the host directory has to be writable by the mapped user, which the
 # deploy user is not.
-install -d -m 0777 "${SITE_HOME}/backups"
+#
+# It must ALSO be owned by the site user. The systemd unit mounts it with
+# `:z`, and podman relabels the source with lsetxattr(security.selinux) —
+# an unprivileged process may only do that on a file it owns. A
+# root-owned directory fails with
+#
+#     Error: lsetxattr(label=system_u:object_r:container_file_t:s0) \
+#          /home/<user>/hku-intranet/backups: operation not permitted
+#
+# and the site never starts. The directory is created as root here, so the
+# ownership has to be set explicitly.
+install -d -m 0777 -o "${SITE_USER}" -g "${SITE_USER}" "${SITE_HOME}/backups"
+chown "${SITE_USER}:${SITE_USER}" "${SITE_HOME}/backups"
 
 # ---------------------------------------------------------------------------
 # 3. The pipeline's SSH key
