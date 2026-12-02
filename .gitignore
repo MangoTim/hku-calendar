@@ -19,6 +19,11 @@ server/backups/
 authtoken.txt
 *.tsbuildinfo
 
+# Local environment files — the secrets stay on the host
+.env
+.env.*
+!.env.example
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
