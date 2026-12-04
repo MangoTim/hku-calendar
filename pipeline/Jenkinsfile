@@ -1,11 +1,17 @@
-// Jenkinsfile — the HKU ENGG Intranet UAT pipeline (the job `pipeline-uat`)
+// Jenkinsfile — the HKU ENGG Intranet pipeline (the jobs `pipeline-dev` and
+// `pipeline-uat`)
 //
 // Code scan → build → push to the registry → image scan → deploy & verify
-// → deploy UAT → record the promotion
+// → deploy DEV → (deploy UAT → record the promotion)
 //
-// The production half is a SECOND job — Jenkinsfile.prod, the job
+// This ONE file serves two jobs, and they differ in exactly one thing: the
+// DEPLOY_UAT parameter. pipeline-dev carries it as false and deploys DEV
+// only — the inner loop, started by a push. pipeline-uat carries it as true
+// and goes on to UAT — the candidate, started by a human.
+//
+// The production half is a THIRD job — Jenkinsfile.prod, the job
 // `pipeline-prod` — which a human starts AFTER the UAT test has passed. This
-// file never touches production. See "The two jobs" below.
+// file never touches production. See "The three jobs" below.
 //
 // ============================================================================
 // What this repository is
@@ -109,11 +115,12 @@
 //        base image that runs as root is caught even if the Containerfile
 //        says otherwise.
 //
-//   4. Pipeline job configuration — TWO jobs, one repository
+//   4. Pipeline job configuration — THREE jobs, one repository
 //        Definition:  Pipeline script from SCM
 //        SCM:         Git | https://github.com/MangoTim/hku-calendar.git
 //        Branch:      */demo
 //        Credentials: (none — the repository is public)
+//        Script Path: pipeline/Jenkinsfile        (the job `pipeline-dev`)
 //        Script Path: pipeline/Jenkinsfile        (the job `pipeline-uat`)
 //        Script Path: pipeline/Jenkinsfile.prod   (the job `pipeline-prod`)
 //        (This repository IS both the pipeline and the application. The
@@ -225,22 +232,78 @@
 //
 //
 // ---------------------------------------------------------------------------
-// The two jobs
+// The three jobs
 //
-//   This file is the UAT half. The production half is a SECOND job —
-//   `pipeline-prod`, running Jenkinsfile.prod from this same repository.
+//   This file is the DEV and the UAT half. The production half is a THIRD job
+//   — `pipeline-prod`, running Jenkinsfile.prod from this same repository.
 //
-//     JOB pipeline-uat  (this file)
+//     JOB pipeline-dev  (this file, DEPLOY_UAT = false)
+//        Checkout -> Fetch App Source -> Resolve Version -> Code Scan ->
+//        Build Image -> Push to Registry -> Image Scan -> Deploy & Verify ->
+//        Deploy DEV
+//        A push to the `demo` branch starts it. It deploys DEV only — the
+//        inner loop, for code that is not ready to be tested.
+//
+//     JOB pipeline-uat  (this file, DEPLOY_UAT = true)
 //        Checkout -> Fetch App Source -> Resolve Version -> Code Scan ->
 //        Build Image -> Push to Registry -> Image Scan -> Deploy & Verify ->
 //        Deploy DEV -> Deploy UAT -> Record Promotion
-//        A push to the `demo` branch starts it. It never touches production.
+//        A human starts it. It never touches production.
 //
 //     JOB pipeline-prod  (Jenkinsfile.prod)
 //        Checkout -> Load Promotion Record -> Verify Promotion ->
 //        Manual Approval -> Deploy PROD
 //        NO triggers block — a push can never start it. A human starts it,
 //        after the UAT test has passed.
+//
+//   The first two jobs are the SAME file with one parameter between them.
+//   That parameter, and the trigger that goes with it, are declared in the
+//   JOB definitions (pipeline/ci/jobs/*.xml) and not in this file — see the
+//   note above the `stages` block.
+//
+// ---------------------------------------------------------------------------
+// Two jobs, one CI band — and the four things that would collide
+//
+//   The two jobs run the SAME CI band, and they can run it at the same time:
+//   a push starts the DEV job while a human is running the UAT job. Build
+//   numbers are PER JOB, so `pipeline-dev #1` and `pipeline-uat #1` are both
+//   "1". Everything that is named after the build number alone would then be
+//   claimed twice, and the loser of the race fails the build for a reason
+//   that has nothing to do with the code. There are four such things, and
+//   each has its own answer:
+//
+//     1. THE CONTAINER NAMES.
+//        `hku-trivy-1` is a name, and podman refuses to reuse a name that is
+//        taken: "name already in use". Every container this file starts is
+//        therefore named `...-${JOB_NAME}-${BUILD_NUMBER}`, which is unique
+//        across jobs as well as across builds.
+//
+//     2. THE VERIFY PORTS.
+//        The 'Deploy & Verify' stage boots the app and a throwaway
+//        PostgreSQL on the CI host, on ports of their own. Two jobs doing
+//        that at the same time would collide on the port ("address already
+//        in use"), so each job has its own pair: 8094/55432 for the UAT job
+//        and 8095/55433 for the DEV job.
+//
+//     3. THE IMAGE TAG.
+//        `v<major>.<minor>.<DDMMYY><NN>` uses the build number, and two jobs
+//        on the same day would mint the SAME tag for DIFFERENT bytes — the
+//        images carry build.number and build.url labels, so they are not
+//        the same image — and the second push would silently overwrite the
+//        first in the registry. The PROD job promotes a tag named in the
+//        promotion record, so that is a production hazard and not a
+//        cosmetic one. The DEV job therefore has a tag namespace of its
+//        own: `v1.1.28102601-dev`.
+//
+//     4. THE DEV HOST.
+//        Both jobs deploy DEV — the UAT job deploys DEV first, so that the
+//        DEV site is running the exact bytes the promotion record names.
+//        The Ansible role asserts that the running container IS the image
+//        this deployment pushed, and two overlapping deployments would
+//        break that assertion. The DEV deploy therefore takes a file lock
+//        (flock) on /var/jenkins_home/locks — both jobs run in the same
+//        controller container, on the same volume, so the file lock is a
+//        real lock.
 //
 //   'Deploy & Verify' boots the image once ON THE CI HOST to prove it starts.
 //   Nothing is deployed from there. The last two stages put the image on UAT
@@ -355,13 +418,19 @@
 //                 ones.
 //   DDMMYY       the build date, pinned to Hong Kong time (the agent
 //                 container runs UTC, the host runs America/New_York).
-//   NN           the UAT job's build number, zero padded to two digits. It is
+//   NN           the job's build number, zero padded to two digits. It is
 //                 monotonic, so a tag is never reused and always maps back to
-//                 exactly one UAT build.
+//                 exactly one build of that job.
+//
+//   The DEV job's tag carries a `-dev` suffix — v1.1.28102601-dev — because
+//   build numbers are PER JOB: `pipeline-dev #1` and `pipeline-uat #1` are
+//   both "1", and without the suffix the two jobs would mint the SAME tag
+//   for DIFFERENT bytes and the second push would silently overwrite the
+//   first in the registry. See "Two jobs, one CI band" above.
 //
 //   Full reference: 192.168.147.110:8082/hku-intranet:v1.1.28102601
 //
-//   THE PROD JOB NEVER MINTS A TAG. Build numbers are per job, so
+//   THE PROD JOB NEVER MINITS A TAG. Build numbers are per job, so
 //   `pipeline-uat #1` and `pipeline-prod #1` on the same day would mint the
 //   SAME tag — v1.1.<DDMMYY>01 — for DIFFERENT bytes, and the second push
 //   would silently overwrite the first in the registry. The PROD job only
@@ -561,6 +630,13 @@ pipeline {
 
         // 8093 is the live production port (container "hku-intranet"); the
         // verify container uses 8094 so it cannot collide with it.
+        //
+        // These are the UAT job's defaults. The DEV job overrides both of
+        // them in the 'Resolve Version' stage, because the two jobs boot
+        // their verify container on the SAME CI host and a port can only be
+        // taken once:
+        //     pipeline-uat   8094 / 55432
+        //     pipeline-dev   8095 / 55433
         VERIFY_PORT   = '8094'
 
         // The throwaway PostgreSQL the verify stage boots on the CI host.
@@ -659,22 +735,33 @@ pipeline {
         disableConcurrentBuilds()
     }
 
-    triggers {
-        // A push to the PIPELINE repository starts a build. Not to the
-        // application repository — that was never what this trigger did: the
-        // GitHub plugin derives the repositories it watches from the JOB's
-        // own SCM, so it only ever watched the pipeline repo.
-        //
-        // It is pollSCM rather than a webhook, and the reason is the same as
-        // it was on the old lab: the controller's only public URL is an
-        // ephemeral Cloudflare quick tunnel, whose hostname changes on every
-        // restart, so there is no stable address for a webhook to post to.
-        //
-        // pollSCM has none of those problems: it polls the job's own SCM
-        // over HTTPS and starts a build when the `demo` branch moves. It is a
-        // core Jenkins trigger, so there is no plugin to keep installed.
-        pollSCM('H/5 * * * *')
-    }
+    // ---- NO `triggers` BLOCK HERE — ON PURPOSE --------------------------
+    //
+    // This ONE file serves two jobs, and they differ in exactly one thing:
+    // the DEPLOY_UAT parameter.
+    //
+    //   pipeline-dev   DEPLOY_UAT = false   the INNER LOOP. Every push starts
+    //                                        it and it deploys DEV only.
+    //   pipeline-uat   DEPLOY_UAT = true    the CANDIDATE. A human starts
+    //                                        it; it deploys DEV, then UAT,
+    //                                        then records the promotion.
+    //
+    // The trigger therefore lives in the JOB definition
+    // (pipeline/ci/jobs/pipeline-dev.xml and pipeline-uat.xml) and NOT here.
+    // A Declarative `triggers` block is applied to whatever job runs this
+    // file, so it would give the DEV job a trigger as well — and then both
+    // jobs would build on every push, twice over, and both would deploy DEV
+    // to the same host at the same time.
+    //
+    // The DEPLOY_UAT parameter is declared in the JOB definition for the same
+    // reason: a Declarative `parameters` block is re-applied on EVERY run,
+    // so it would reset the DEV job's default back to true the first time
+    // that job ran, and the DEV job would start deploying UAT again.
+    //
+    // The trigger that used to be here was pollSCM('H/5 * * * *'), and it is
+    // still one — it is just in the job XML now. To give the UAT job a
+    // trigger back, add the SCMTrigger to pipeline-uat.xml; the DEV job keeps
+    // its own.
 
     stages {
 
@@ -770,16 +857,57 @@ pipeline {
             // registry — its tag comes from the promotion record.
             steps {
                 script {
+                    // ------------------------------------------------------------------
+                    // The resources that belong to THIS job.
+                    //
+                    // Two jobs run this file, and they can run at the same time:
+                    // a push starts the DEV job while a human is running the UAT
+                    // job. Build numbers are per JOB, so `pipeline-dev #1` and
+                    // `pipeline-uat #1` are both "1" — and everything named after
+                    // the build number alone would collide.
+                    //
+                    // The container names already carry the job name (they are
+                    // `...-${JOB_NAME}-${BUILD_NUMBER}`), so `hku-trivy-1` cannot
+                    // be claimed by two jobs at once. What is left is the tag
+                    // and the two verify ports.
+                    // ------------------------------------------------------------------
+                    def isDevJob = (env.JOB_NAME == 'pipeline-dev')
+
+                    // The tag. Two jobs, one day, the same build number would
+                    // mint the SAME tag for DIFFERENT bytes — the images carry
+                    // build.number and build.url labels, so they are not the
+                    // same image — and the second push would silently
+                    // overwrite the first in the registry. The PROD job
+                    // promotes a tag named in the promotion record, so an
+                    // overwritten tag is a production hazard, not a cosmetic
+                    // one. The DEV job therefore has a tag namespace of its
+                    // own:
+                    //     pipeline-dev   v1.1.28102601-dev
+                    //     pipeline-uat   v1.1.28102601
+                    // The UAT tag keeps the documented shape, because that is
+                    // the one the promotion record names and PROD pulls.
+                    def tagSuffix = isDevJob ? '-dev' : ''
+
+                    // The verify container's ports. Both jobs boot their verify
+                    // container — and its throwaway PostgreSQL — on the SAME CI
+                    // host, and a port that is already taken fails the build
+                    // with "address already in use". So each job gets a pair
+                    // of its own.
+                    env.VERIFY_PORT    = isDevJob ? '8095' : '8094'
+                    env.VERIFY_DB_PORT = isDevJob ? '55433' : '55432'
+
                     def base = sh(script: "tr -d ' \\n' < app/VERSION", returnStdout: true).trim()
                     def day  = sh(script: "TZ=Asia/Hong_Kong date +%d%m%y", returnStdout: true).trim()
                     def seq  = sh(script: "printf '%02d' ${BUILD_NUMBER}", returnStdout: true).trim()
 
-                    env.IMAGE_VERSION = "v${base}.${day}${seq}"
+                    env.IMAGE_VERSION = "v${base}.${day}${seq}${tagSuffix}"
                     env.FULL_IMAGE    = "${env.REGISTRY}/${env.IMAGE_NAME}:${env.IMAGE_VERSION}"
                     env.SCAN_IMAGE    = "${env.IMAGE_NAME}-scan:${env.IMAGE_VERSION}"
 
+                    echo "Job           : ${env.JOB_NAME} #${BUILD_NUMBER}"
                     echo "Image version : ${env.IMAGE_VERSION}"
                     echo "Full image ref: ${env.FULL_IMAGE}"
+                    echo "Verify ports  : ${env.VERIFY_PORT} (app) / ${env.VERIFY_DB_PORT} (db)"
                 }
             }
         }
@@ -802,7 +930,7 @@ pipeline {
                     #    a build failure.
                     # ------------------------------------------------------------------
                     SECRET_RC=0
-                    podman run --rm --name hku-trivy-fs-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-fs-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v trivy-cache:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
@@ -832,7 +960,7 @@ pipeline {
                     # blocks on any secret the JSON run saw. Both must be
                     # clean for the build to pass.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-trivy-fs-json-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-fs-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v trivy-cache:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
@@ -874,13 +1002,13 @@ pipeline {
                     #    a scan failure, not a finding. Nothing is written:
                     #    the directory is identical before and after.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-audit-fs-${BUILD_NUMBER} \
+                    podman run --rm --name hku-audit-fs-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/app \
                         --entrypoint sh -w /app oven/bun:1.4-alpine \
                         -c 'bun audit --json' > bun-audit-root.json 2> bun-audit-root.log || true
 
-                    podman run --rm --name hku-audit-fs-srv-${BUILD_NUMBER} \
+                    podman run --rm --name hku-audit-fs-srv-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/app \
                         --entrypoint sh -w /app/server oven/bun:1.4-alpine \
@@ -1178,7 +1306,7 @@ pipeline {
                     # has nothing to do with what is actually deployed.
                     # ------------------------------------------------------------------
                     CONFIG_RC=0
-                    podman run --rm --name hku-trivy-config-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-config-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v trivy-cache:/root/.cache/trivy \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
@@ -1266,7 +1394,7 @@ pipeline {
                     # finding at ANY severity, so none may be filtered away
                     # before the script sees it.
                     TRIVY_RC=0
-                    podman run --rm --name hku-trivy-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
                         -v trivy-cache:/root/.cache/trivy \
@@ -1325,7 +1453,7 @@ pipeline {
                     # day is the authority, not a number written down here.
                     # ------------------------------------------------------------------
                     TRIVY_OS_RC=0
-                    podman run --rm --name hku-trivy-os-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
                         -v trivy-cache:/root/.cache/trivy \
@@ -1349,7 +1477,7 @@ pipeline {
 
                     # The HIGH findings are not gated, but they are assessed, so
                     # they belong in the artifact that goes to the client.
-                    podman run --rm --name hku-trivy-os-high-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-high-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
                         -v trivy-cache:/root/.cache/trivy \
@@ -1378,7 +1506,7 @@ pipeline {
                     # JSON is a CRITICAL in the image, whatever the table run
                     # said.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-trivy-os-json-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
                         -v trivy-cache:/root/.cache/trivy \
@@ -1501,7 +1629,7 @@ pipeline {
                     # still own port 55432, and the next build would then fail
                     # with "address already in use". --replace removes the
                     # leftover first, so the stage is repeatable.
-                    podman run -d --replace --name hku-verify-db-${BUILD_NUMBER} \
+                    podman run -d --replace --name hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host \
                         -e POSTGRES_USER=verify \
                         -e POSTGRES_PASSWORD=verify \
@@ -1514,22 +1642,22 @@ pipeline {
                     # is on the image's PATH but is NOT what `podman exec`
                     # resolves a bare command name against.
                     for i in $(seq 1 30); do
-                        if podman exec hku-verify-db-${BUILD_NUMBER} \
+                        if podman exec hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                              /usr/local/bin/pg_isready -h 127.0.0.1 -p ${VERIFY_DB_PORT} \
                              -U verify -d engg_intranet_verify > /dev/null 2>&1; then
                             break
                         fi
                         sleep 2
                     done
-                    podman exec hku-verify-db-${BUILD_NUMBER} \
+                    podman exec hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                         /usr/local/bin/pg_isready -h 127.0.0.1 -p ${VERIFY_DB_PORT} \
                         -U verify -d engg_intranet_verify \
                         || { echo "BLOCKED: the throwaway database did not start"; \
-                             podman logs hku-verify-db-${BUILD_NUMBER} || true; \
+                             podman logs hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     # ----- the application under test ------------------------------------
-                    podman run -d --replace --name hku-intranet-verify-${BUILD_NUMBER} \
+                    podman run -d --replace --name hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host \
                         -e HOST=127.0.0.1 \
                         -e PORT=${VERIFY_PORT} \
@@ -1551,12 +1679,12 @@ pipeline {
 
                     curl -fsS "http://127.0.0.1:${VERIFY_PORT}/health" | grep -q '"status":"ok"' \
                         || { echo "BLOCKED: /health did not return status ok"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     curl -fsS "http://127.0.0.1:${VERIFY_PORT}/" | grep -q '<div id="root">' \
                         || { echo "BLOCKED: SPA index missing root div"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     # The application's own readiness answer: which database it
@@ -1573,11 +1701,11 @@ pipeline {
                     echo "${READY}"
                     echo "${READY}" | grep -q '"db":"ok"' \
                         || { echo "BLOCKED: the application did not reach its database"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
                     echo "${READY}" | grep -q '"database":"engg_intranet_verify"' \
                         || { echo "BLOCKED: the application is on the wrong database"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     echo "Webpage verified: /health ok + SPA root div + database reachable on 127.0.0.1:${VERIFY_PORT}"
@@ -1590,8 +1718,8 @@ pipeline {
                         # operation — silently, with rc 0 — when ONE of the
                         # names does not exist. Without --ignore the leftover
                         # container keeps port 55432 and the next build fails.
-                        podman rm -f --ignore hku-intranet-verify-${BUILD_NUMBER} \
-                                           hku-verify-db-${BUILD_NUMBER} || true
+                        podman rm -f --ignore hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
+                                           hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} || true
                     '''
                 }
             }
@@ -1614,6 +1742,29 @@ pipeline {
             steps {
                 sh '''
                     set -eux
+
+                    # ------------------------------------------------------------------
+                    # The DEV host is deployed by BOTH jobs, and they can run at
+                    # the same time. The Ansible role asserts that the running
+                    # container is the image THIS deployment pushed — so two
+                    # deployments overlapping would make that assertion fail,
+                    # for reasons that have nothing to do with the code.
+                    #
+                    # The lock is a file under JENKINS_HOME: both jobs run in
+                    # the same controller container, on the same volume, so a
+                    # file lock is a real lock here. There is no `lock` step on
+                    # this controller — the workflow-support plugin installed
+                    # here carries no LockStep — so flock(1) does the job.
+                    # flock is released when this shell exits, including when
+                    # it exits because a step failed.
+                    # ------------------------------------------------------------------
+                    mkdir -p /var/jenkins_home/locks
+                    exec 9>/var/jenkins_home/locks/intranet-dev-deploy.lock
+                    if ! flock -w 1200 9; then
+                        echo "BLOCKED: another build has been deploying DEV for 20 minutes."
+                        exit 1
+                    fi
+                    echo "DEV deploy lock: held"
 
                     # The Jenkins container's HOME is /home/server, not
                     # JENKINS_HOME, so the "~/.ssh/id_rhai108_rsa" in
@@ -1669,6 +1820,18 @@ pipeline {
             // container and its OWN database role. The image is pulled from
             // the registry on .110 over the network, which is the same path
             // a real promotion takes.
+            //
+            // The DEV-only switch. The parameter comes from the JOB
+            // definition — pipeline-dev.xml carries it as false,
+            // pipeline-uat.xml as true — and a job that has no such parameter
+            // at all deploys UAT, which is what this file has always done.
+            when {
+                expression {
+                    return params.DEPLOY_UAT == null
+                        ? true
+                        : params.DEPLOY_UAT.toString().toBoolean()
+                }
+            }
             steps {
                 sh '''
                     set -eux
@@ -1731,9 +1894,22 @@ pipeline {
             // It is written AFTER the UAT health and database checks pass, so
             // a record can only ever describe an image that actually reached
             // UAT and was actually running there.
+            //
+            // The same DEV-only switch as the UAT stage: a run that deployed
+            // DEV only has nothing to record, and it must NOT overwrite the
+            // record of the run that was actually tested. The record is what
+            // the production job promotes, so it may only change when a human
+            // has looked at UAT.
+            when {
+                expression {
+                    return params.DEPLOY_UAT == null
+                        ? true
+                        : params.DEPLOY_UAT.toString().toBoolean()
+                }
+            }
             steps {
                 script {
-                    def promotionId = "uat-${BUILD_NUMBER}"
+                    def promotionId = "uat-" + BUILD_NUMBER
 
                     // The date is pinned to Hong Kong time, like the tag's
                     // DDMMYY part: the agent container runs UTC and the host
@@ -1813,18 +1989,18 @@ UAT_DB=${env.UAT_DB}
                 # names does not exist. Most of these names do not exist in
                 # any given build, so without --ignore this block removes
                 # nothing at all.
-                podman rm -f --ignore hku-audit-${BUILD_NUMBER} \
-                             hku-audit-fs-${BUILD_NUMBER} \
-                             hku-audit-fs-srv-${BUILD_NUMBER} \
-                             hku-trivy-config-${BUILD_NUMBER} \
-                             hku-trivy-${BUILD_NUMBER} \
-                             hku-trivy-fs-${BUILD_NUMBER} \
-                             hku-trivy-fs-json-${BUILD_NUMBER} \
-                             hku-trivy-os-${BUILD_NUMBER} \
-                             hku-trivy-os-high-${BUILD_NUMBER} \
-                             hku-trivy-os-json-${BUILD_NUMBER} \
-                             hku-intranet-verify-${BUILD_NUMBER} \
-                             hku-verify-db-${BUILD_NUMBER} 2>/dev/null || true
+                podman rm -f --ignore hku-audit-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-audit-fs-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-audit-fs-srv-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-config-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-fs-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-fs-json-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-high-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-json-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} 2>/dev/null || true
 
                 # Force-clear any other container still holding the scan-only
                 # image. ${SCAN_IMAGE} is never used by the production
@@ -1841,35 +2017,60 @@ UAT_DB=${env.UAT_DB}
             '''
         }
         success {
-            echo "Pipeline SUCCESS — ${env.FULL_IMAGE} was scanned and is live on DEV and UAT. Nothing was deployed to production."
-            emailext (
-                subject: "✅ UAT build #${BUILD_NUMBER} PASSED — ${env.FULL_IMAGE} is live on UAT",
-                body: """<h2>HKU ENGG Intranet — CI/CD — UAT Build #${BUILD_NUMBER} PASSED</h2>
-                    <p>Image: <code>${env.FULL_IMAGE}</code></p>
-                    <p>Digest: <code>${env.IMAGE_DIGEST}</code></p>
-                    <p>Application: <code>${APP_REPO}</code> @ <code>${APP_COMMIT}</code></p>
-                    <p>Image scan (Trivy, open source): <b>compliant</b> — the image does not run as root (DS002 + the built image's own USER), no HIGH/CRITICAL Containerfile misconfiguration</p>
-                    <p>Code scan: no secrets in the source tree, no HIGH/CRITICAL dependency advisories, no CRITICAL OS CVEs</p>
-                    <p>Deploy verify: /health + SPA root ok on <code>127.0.0.1:${VERIFY_PORT}</code></p>
-                    <p><b>DEV</b>: <a href=\"http://${DEV_HOST}:${DEV_PORT}/\">http://${DEV_HOST}:${DEV_PORT}/</a> (database <code>${DEV_DB}</code>)</p>
-                    <p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>)</p>
-                    <p><b>PROD</b>: not touched. This job never deploys to production.</p>
-                    <p><b>Next step</b>: test UAT. When it passes, start the <code>pipeline-prod</code> job to promote these exact bytes — the promotion record is <code>${env.PROMOTION_FILE}</code>.</p>
-                    <p>Reports: <a href=\"${env.BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
-                       Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
-                """,
-                mimeType: 'text/html',
-                to: 'tim.wong@systex.com.hk'
-            )
+            // A `post` block only accepts STEPS, so the Groovy below lives
+            // inside a `script` block.
+            script {
+                // A DEV-only run stops at DEV; the UAT job goes on to UAT. The
+                // mail has to say which one happened — otherwise the
+                // recipient reads a "UAT build" mail for a build that never
+                // touched UAT.
+                //
+                // The parameter is the same switch the 'Deploy UAT' stage
+                // uses, and a job that has no such parameter at all deploys
+                // UAT, which is what this file has always done.
+                def deployedUat = (params.DEPLOY_UAT == null)
+                    ? true
+                    : params.DEPLOY_UAT.toString().toBoolean()
+                def scope = deployedUat ? 'UAT' : 'DEV'
+
+                def uatLine = deployedUat
+                    ? "<p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>)</p>"
+                    : "<p><b>UAT</b>: not touched — this run deployed DEV only.</p>"
+
+                def nextLine = deployedUat
+                    ? "<p><b>Next step</b>: test UAT. When it passes, start the <code>pipeline-prod</code> job to promote these exact bytes — the promotion record is <code>${env.PROMOTION_FILE}</code>.</p>"
+                    : "<p><b>Next step</b>: this was the DEV job. When the code is ready to be tested, start the <code>pipeline-uat</code> job — it deploys UAT and records the promotion.</p>"
+
+                echo "Pipeline SUCCESS — ${env.FULL_IMAGE} was scanned and is live on ${deployedUat ? 'DEV and UAT' : 'DEV'}. Nothing was deployed to production."
+                emailext (
+                    subject: "✅ ${scope} build #${BUILD_NUMBER} PASSED — ${env.FULL_IMAGE} is live on ${deployedUat ? 'UAT' : 'DEV'}",
+                    body: """<h2>HKU ENGG Intranet — CI/CD — ${scope} Build #${BUILD_NUMBER} PASSED</h2>
+                        <p>Image: <code>${env.FULL_IMAGE}</code></p>
+                        <p>Digest: <code>${env.IMAGE_DIGEST}</code></p>
+                        <p>Application: <code>${APP_REPO}</code> @ <code>${APP_COMMIT}</code></p>
+                        <p>Image scan (Trivy, open source): <b>compliant</b> — the image does not run as root (DS002 + the built image's own USER), no HIGH/CRITICAL Containerfile misconfiguration</p>
+                        <p>Code scan: no secrets in the source tree, no HIGH/CRITICAL dependency advisories, no CRITICAL OS CVEs</p>
+                        <p>Deploy verify: /health + SPA root ok on <code>127.0.0.1:${VERIFY_PORT}</code></p>
+                        <p><b>DEV</b>: <a href=\"http://${DEV_HOST}:${DEV_PORT}/\">http://${DEV_HOST}:${DEV_PORT}/</a> (database <code>${DEV_DB}</code>)</p>
+                        ${uatLine}
+                        <p><b>PROD</b>: not touched. This job never deploys to production.</p>
+                        ${nextLine}
+                        <p>Reports: <a href=\"${env.BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
+                           Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                           Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    """,
+                    mimeType: 'text/html',
+                    to: 'tim.wong@systex.com.hk'
+                )
+            }
         }
         failure {
             echo "Pipeline FAILED — check the failing stage above for the blocking finding"
             emailext (
-                subject: "❌ UAT build #${BUILD_NUMBER} FAILED",
-                body: """<h2>HKU ENGG Intranet — CI/CD — UAT Build #${BUILD_NUMBER} FAILED</h2>
+                subject: "❌ build #${BUILD_NUMBER} FAILED — ${env.JOB_NAME}",
+                body: """<h2>HKU ENGG Intranet — CI/CD — ${env.JOB_NAME} Build #${BUILD_NUMBER} FAILED</h2>
                     <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
-                    <p>Check the console for the failure stage. This job only ever touches UAT, so nothing was deployed to UAT and nothing was deployed to production.</p>
+                    <p>Check the console for the failure stage. This job never deploys to production.</p>
                     <p>Reports: <a href=\"${env.BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
                        Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
                        Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>

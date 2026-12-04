@@ -2,7 +2,7 @@
 
 This directory is everything it takes to turn a bare RHEL 9 host into the
 CI host of the new DEV/UAT/PROD lab: the image registry, the Jenkins
-controller, the agent image, the two pipeline jobs and the key the pipeline
+controller, the agent image, the three pipeline jobs and the key the pipeline
 authenticates with.
 
 It does **not** touch the old .103/.104/.105 lab. Different controller,
@@ -16,7 +16,7 @@ ngrok tunnel cannot be reached from here.
 
 | | | |
 |---|---|---|
-| Jenkins controller | `192.168.147.110:8081` | runs the two pipeline jobs |
+| Jenkins controller | `192.168.147.110:8081` | runs the three pipeline jobs |
 | Image registry | `192.168.147.110:8082` | plain HTTP, the v2 API |
 | Trivy cache | the `trivy-cache` volume | the vulnerability database, downloaded once |
 
@@ -114,27 +114,51 @@ systemctl restart hku-jenkins.service
 
 ---
 
-## The two jobs
+## The three jobs
 
-Both are applied from `jobs/*.xml` over the REST API, so the controller
+All three are applied from `jobs/*.xml` over the REST API, so the controller
 comes up with the jobs already there.
 
-### `pipeline-uat` (`pipeline/Jenkinsfile`)
+### `pipeline-dev` (`pipeline/Jenkinsfile`)
 
 * SCM: `https://github.com/MangoTim/hku-calendar.git`, branch `*/demo`
 * Credentials: **none** — the repository is public on GitHub
 * Trigger: `pollSCM`, every five minutes
+* Parameter: `DEPLOY_UAT`, default **false**
 
-A push to the `demo` branch starts a build. It never touches production.
+A push to the `demo` branch starts a build. It runs the whole CI band and
+deploys **DEV** — and stops. It never reaches UAT and never writes a
+promotion record, so a push can never change what production is promoted
+from.
+
+### `pipeline-uat` (`pipeline/Jenkinsfile`)
+
+* SCM: the same, branch `*/demo`
+* Credentials: **none**
+* Trigger: **none**
+* Parameter: `DEPLOY_UAT`, default **true**
+
+A human starts it. It deploys DEV, then UAT, then writes the promotion
+record. It never touches production.
 
 ### `pipeline-prod` (`pipeline/Jenkinsfile.prod`)
 
 * SCM: the same, branch `*/demo`
 * Credentials: **none**
 * Trigger: **none**
+* Parameters: `PROMOTION_ID` (default `latest`), `MAX_AGE_HOURS` (default `72`)
 
 A push can never start it. A human starts it, after the UAT test has
 passed, and approves the promotion in the `input` step.
+
+### Why the trigger and the parameter are in the XML
+
+`pipeline-dev` and `pipeline-uat` run **the same Jenkinsfile**, and a
+Declarative `triggers` or `parameters` block applies to *whatever job runs
+the file* — and is re-applied on every run. So a `triggers` block in the
+file would give the UAT job a trigger as well, and a `parameters` block
+would reset the DEV job's default back to `true` the first time that job
+ran. Both belong in the job definition instead.
 
 ---
 

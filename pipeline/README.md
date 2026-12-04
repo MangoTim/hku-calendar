@@ -4,26 +4,38 @@ The pipeline that takes the intranet application from a commit on GitHub
 to a running container on DEV and UAT, and — **after a human has tested
 it** — the **same bytes** on production.
 
-It is **two Jenkins jobs**, not one:
+It is **three Jenkins jobs**, not one — and two of them run the *same*
+Jenkinsfile:
 
 ```
-GitHub ─▶ [ pipeline-uat ] ──▶ registry (192.168.147.110:8082)
+a push ─▶ [ pipeline-dev ] ──▶ registry (192.168.147.110:8082)
+           code scan → build → push → image scan → DEV
+           (Trivy,     (podman)  (registry)  (Trivy   .110:8096
+            bun audit)                       only)   engg_..._dev
+           DEV only — the inner loop. No UAT, no promotion record.
+
+a human ─▶ [ pipeline-uat ] ──▶ the same file, one parameter different
            code scan → build → push → image scan → DEV → UAT → record the promotion
-           (Trivy,     (podman)  (registry)  (Trivy   .110:8096  .111:8097
-            bun audit)                       only)   engg_..._dev engg_..._uat
-                                                          │
-                                     the human tests UAT   │
-                                                          ▼
-                              [ pipeline-prod ]  ──▶ PROD
-                              load the record → verify → APPROVAL → deploy
-                                                             .112:8093
-                                                             engg_intranet
+                                                              .111:8097
+                                                              engg_..._uat
+                                                            │
+                                   the human tests UAT      │
+                                                            ▼
+                            [ pipeline-prod ]  ──▶ PROD
+                            load the record → verify → APPROVAL → deploy
+                                                           .112:8093
+                                                           engg_intranet
 ```
 
 The split is the point. The UAT job **finishes** and leaves UAT running;
 the human test happens *between* the two jobs — an hour later, overnight,
 whatever. The PROD job is started by hand, and it promotes the exact bytes
 that were tested.
+
+And a push reaches **only** the DEV job. The UAT job has no trigger, so the
+promotion record — the thing production is promoted from — only changes when
+a human has looked at UAT. Otherwise a push in the middle of a UAT test
+would replace the record with bytes nobody looked at.
 
 ---
 
@@ -116,7 +128,11 @@ network — the same path a real promotion takes.
 
 ## The stages
 
-### Job `pipeline-uat` — build and deploy UAT
+### Jobs `pipeline-dev` and `pipeline-uat` — the CI band
+
+Both run **the same Jenkinsfile**. The DEV job carries `DEPLOY_UAT = false`,
+the UAT job `DEPLOY_UAT = true`, and the two stages that the parameter
+gates are the only difference between them.
 
 | Stage | What it does | Gate |
 |---|---|---|
@@ -129,10 +145,34 @@ network — the same path a real promotion takes.
 | `Image Scan` | Trivy only: the Containerfile's own configuration (DS002 — the image must not run as root) and the `USER` of the image that was actually built, then Trivy on the library tree (sorted by `scripts/trivy_scope.py`) and on the OS packages | **hard gate** |
 | `Deploy & Verify` | boots the image once on the CI host, against a throwaway database, to prove it starts | |
 | `Deploy DEV (Database & Application)` | Ansible → `.110:8096`, then checks the database it is connected to | |
-| `Deploy UAT (Database & Application)` | Ansible → `.111:8097`, then checks the database it is connected to | |
-| `Record Promotion` | writes what was deployed — image, digest, app commit, UAT endpoint — to a file under `JENKINS_HOME` | |
+| `Deploy UAT (Database & Application)` | Ansible → `.111:8097`, then checks the database it is connected to | *UAT job only* |
+| `Record Promotion` | writes what was deployed — image, digest, app commit, UAT endpoint — to a file under `JENKINS_HOME` | *UAT job only* |
 
-This job never touches production. A push to `demo` starts it.
+The DEV job stops after `Deploy DEV`. It never reaches UAT and never writes a
+promotion record — so a push can never change what production is promoted
+from. Neither job touches production.
+
+**Where the difference lives.** The `DEPLOY_UAT` parameter and the trigger are
+declared in the **job definitions** (`ci/jobs/pipeline-dev.xml`,
+`ci/jobs/pipeline-uat.xml`), not in the Jenkinsfile. That is not a style
+choice — a Declarative `parameters` block is re-applied on *every* run, so it
+would reset the DEV job's default back to `true` the first time that job ran,
+and the DEV job would start deploying UAT again. A Declarative `triggers`
+block is applied to whatever job runs the file, so it would give the UAT job
+a trigger too, and both jobs would build on every push — twice over, and both
+deploying DEV to the same host at the same time.
+
+**Two jobs, one CI band.** They can run at the same time — a push starts the
+DEV job while a human is running the UAT job — and build numbers are per
+job, so `pipeline-dev #1` and `pipeline-uat #1` are both "1". Four things
+would have collided, and each has its own answer:
+
+| Thing | The answer |
+|---|---|
+| container names | `...-${JOB_NAME}-${BUILD_NUMBER}`, so `hku-trivy-1` cannot be claimed twice |
+| the verify ports | the UAT job takes 8094/55432, the DEV job 8095/55433 |
+| the image tag | the DEV job's tag ends in `-dev` — `v1.1.28102601-dev` |
+| the DEV host | the DEV deploy takes a file lock (`flock`) — there is no `lock` step on this controller, and both jobs share the controller's volume |
 
 ### Job `pipeline-prod` — promote what was tested
 
@@ -399,44 +439,51 @@ never travels through Jenkins.
 
 ### The Jenkins jobs
 
-Both are created by `pipeline/ci/install-ci-host.sh` from
+All three are created by `pipeline/ci/install-ci-host.sh` from
 `pipeline/ci/jobs/*.xml`, so the controller comes up with them already
 there:
 
-| | `pipeline-uat` | `pipeline-prod` |
-|---|---|---|
-| Definition | *Pipeline script from SCM* | *Pipeline script from SCM* |
-| SCM | Git · `https://github.com/MangoTim/hku-calendar.git` | the same |
-| Branch | `*/demo` | the same |
-| Credentials | **none** — the repository is public | the same |
-| Script Path | `pipeline/Jenkinsfile` | `pipeline/Jenkinsfile.prod` |
-| Trigger | `pollSCM` — a push starts it | **none** — a human starts it |
-| Parameters | none | `PROMOTION_ID` (default `latest`), `MAX_AGE_HOURS` (default `72`) |
+| | `pipeline-dev` | `pipeline-uat` | `pipeline-prod` |
+|---|---|---|---|
+| Definition | *Pipeline script from SCM* | the same | the same |
+| SCM | Git · `https://github.com/MangoTim/hku-calendar.git` | the same | the same |
+| Branch | `*/demo` | the same | the same |
+| Credentials | **none** — the repository is public | the same | the same |
+| Script Path | `pipeline/Jenkinsfile` | `pipeline/Jenkinsfile` | `pipeline/Jenkinsfile.prod` |
+| Trigger | `pollSCM` — a push starts it | **none** — a human starts it | **none** — a human starts it |
+| Parameters | `DEPLOY_UAT` (default `false`) | `DEPLOY_UAT` (default `true`) | `PROMOTION_ID` (default `latest`), `MAX_AGE_HOURS` (default `72`) |
+| Deploys | DEV | DEV, then UAT | PROD, after an approval |
 
 The Script Path points **into** `pipeline/` because the repository root is
 the application. The `demo` branch is the whole of this lab; `main` still
 carries the older Aqua-era pipeline and the `.103/.104/.105` topology.
 
+**The trigger and the parameter are in the job XML, not in the Jenkinsfile.**
+A Declarative `triggers` block is applied to whatever job runs the file, and
+a Declarative `parameters` block is re-applied on every run — so either one
+in the Jenkinsfile would leak into both jobs that run it.
+
 ---
 
 ## The trigger
 
-The pipeline does not have to be started from the Jenkins UI. The Jenkinsfile
-declares
+The DEV job does not have to be started from the Jenkins UI. Its **job
+definition** carries
 
-```groovy
-triggers {
-    pollSCM('H/5 * * * *')
-}
+```xml
+<hudson.triggers.SCMTrigger>
+  <spec>H/5 * * * *</spec>
+</hudson.triggers.SCMTrigger>
 ```
 
 `pollSCM` is a **core** Jenkins trigger — nothing to install. Every five
 minutes Jenkins asks the job's own SCM whether `demo` has moved, and if it
 has, the run starts. No button to press.
 
-Only `pipeline-uat` carries the trigger. `pipeline-prod` has no `triggers`
-block at all, so nothing ever starts it from a push — even though both jobs
-share the same SCM. Production moves only when a person starts it.
+Only `pipeline-dev` carries the trigger. `pipeline-uat` and `pipeline-prod`
+have none at all, so nothing ever starts them from a push — even though all
+three jobs share the same SCM. UAT and production move only when a person
+starts them.
 
 **It polls the PIPELINE repository, not the application repository.** The
 trigger derives the repositories it watches from the job's own SCM, so it
@@ -467,16 +514,24 @@ v<major>.<minor>.<DDMMYY><NN>          e.g. v1.1.30112601
 - `major.minor` comes from the `VERSION` file in the repository root.
 - `DDMMYY` is the build date, pinned to Hong Kong time (the agent container
   runs UTC, the host runs America/New_York).
-- `NN` is the UAT job's build number, zero padded. It is monotonic, so a tag is
-  never reused and always maps back to exactly one **UAT** build.
+- `NN` is the job's build number, zero padded. It is monotonic, so a tag is
+  never reused and always maps back to exactly one build of that job.
 
 Full reference: `192.168.147.110:8082/hku-intranet:v1.1.30112601`
 
-**The PROD job never mints a tag.** Build numbers are per job, so
-`pipeline-uat #1` and `pipeline-prod #1` on the same day would mint the *same*
-tag — `v1.1.<DDMMYY>01` — for *different* bytes, and the second push would
-silently overwrite the first in the registry. The PROD job therefore only ever
-reads the registry: its tag and its digest come from the promotion record.
+**Build numbers are per job**, and that is the rule two of these jobs hang on:
+
+- **The PROD job never mints a tag.** `pipeline-uat #1` and
+  `pipeline-prod #1` on the same day would mint the *same* tag —
+  `v1.1.<DDMMYY>01` — for *different* bytes, and the second push would
+  silently overwrite the first in the registry. The PROD job therefore only
+  ever reads the registry: its tag and its digest come from the promotion
+  record.
+- **The DEV job has its own tag namespace** — `v1.1.30112601-dev` — for the
+  same reason: `pipeline-dev #1` and `pipeline-uat #1` are both "1". The
+  images are not the same bytes (they carry `build.number` and `build.url`
+  labels), so one would overwrite the other in the registry, and the tag the
+  promotion record names is the one production is promoted from.
 
 ---
 
@@ -484,8 +539,9 @@ reads the registry: its tag and its digest come from the promotion record.
 
 | | |
 |---|---|
-| the UAT pipeline | [`Jenkinsfile`](Jenkinsfile) |
+| the DEV and UAT pipeline | [`Jenkinsfile`](Jenkinsfile) — one file, two jobs |
 | the production pipeline | [`Jenkinsfile.prod`](Jenkinsfile.prod) |
+| the job definitions | [`ci/jobs/`](ci/jobs/) — the trigger and the `DEPLOY_UAT` parameter |
 | the deployment | [`ansible/`](ansible/) — [its own README](ansible/README.md) |
 | the CI host | [`ci/`](ci/) — [its own README](ci/README.md) |
 | the site bundles | [`../sites/`](../sites/) |
@@ -496,8 +552,9 @@ reads the registry: its tag and its digest come from the promotion record.
 
 ### The pipeline
 
-The UAT job starts on a push to `demo`, or by hand from the Jenkins UI
-(*Build Now* on `pipeline-uat`). The PROD job is started by hand only
+The DEV job starts on a push to `demo`, or by hand from the Jenkins UI
+(*Build Now* on `pipeline-dev`). The UAT job is started by hand only
+(*Build Now* on `pipeline-uat`), and the PROD job is started by hand only
 (*Build with Parameters* on `pipeline-prod`) — `PROMOTION_ID` defaults to
 `latest`, which promotes the most recent UAT run.
 

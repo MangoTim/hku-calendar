@@ -2,7 +2,8 @@
 <!--
   The UAT job of the INDEPENDENT lab (192.168.147.110).
 
-  It is the job that a push to the `demo` branch starts:
+  It is the CANDIDATE: a human starts it, once the code is ready to be
+  tested.
 
       SCM         Git | https://github.com/MangoTim/hku-calendar.git
       Branch      */demo
@@ -12,10 +13,27 @@
   The Script Path points INTO pipeline/ because the repository root is the
   APPLICATION: this one repository carries both halves.
 
-  The trigger is pollSCM, not a webhook. The controller's only public
-  address is an ephemeral tunnel whose hostname changes on every restart,
-  so there is nothing stable for a webhook to post to. pollSCM is a CORE
-  Jenkins trigger - nothing to install, nothing to renew.
+  It runs the SAME Jenkinsfile as the DEV job (pipeline-dev.xml). The two
+  differ in one thing: DEPLOY_UAT, which is true here and false there. With
+  it true, the job deploys DEV, then UAT, then records the promotion.
+
+  There is NO trigger here, and that is the point. The push to the `demo`
+  branch starts pipeline-dev, which deploys DEV only. UAT - and with it the
+  promotion record that production is promoted from - changes only when a
+  human starts this job. Otherwise a push in the middle of a UAT test would
+  replace the record with bytes nobody looked at.
+
+  To give this job a trigger back, add the SCMTrigger to the properties
+  below:
+
+      <org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+        <triggers>
+          <hudson.triggers.SCMTrigger>
+            <spec>H/5 * * * *</spec>
+            <ignorePostCommitHooks>false</ignorePostCommitHooks>
+          </hudson.triggers.SCMTrigger>
+        </triggers>
+      </org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
 
   The job config is applied by pipeline/ci/install-ci-host.sh with the
   REST API (POST /createItem), so the controller comes up with the job
@@ -29,14 +47,12 @@
         <string>org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty</string>
         <string>jenkins.model.BuildDiscarderProperty</string>
       </jobProperties>
-      <triggers>
-        <string>hudson.triggers.SCMTrigger</string>
-      </triggers>
+      <triggers/>
       <parameters/>
       <options/>
     </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
   </actions>
-  <description>HKU ENGG Intranet, UAT job of the independent lab: code scan, build, push to the registry on .110:8082, image scan, deploy DEV (.110:8096 / engg_intranet_dev), deploy UAT (.111:8097 / engg_intranet_uat), record the promotion. Production is deployed by the separate pipeline-prod job, which a human starts.</description>
+  <description>HKU ENGG Intranet, UAT job of the independent lab: code scan, build, push to the registry on .110:8082, image scan, deploy DEV (.110:8096 / engg_intranet_dev), deploy UAT (.111:8097 / engg_intranet_uat), record the promotion. No trigger - a human starts it. Production is deployed by the separate pipeline-prod job, which a human starts too.</description>
   <keepDependencies>false</keepDependencies>
   <properties>
     <jenkins.model.BuildDiscarderProperty>
@@ -51,14 +67,15 @@
     <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
       <abortPrevious>false</abortPrevious>
     </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
-    <org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
-      <triggers>
-        <hudson.triggers.SCMTrigger>
-          <spec>H/5 * * * *</spec>
-          <ignorePostCommitHooks>false</ignorePostCommitHooks>
-        </hudson.triggers.SCMTrigger>
-      </triggers>
-    </org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.BooleanParameterDefinition>
+          <name>DEPLOY_UAT</name>
+          <description>Deploy to UAT and record the promotion. It is TRUE in this job. Turn it off for a DEV-only run of this job.</description>
+          <defaultValue>true</defaultValue>
+        </hudson.model.BooleanParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
   </properties>
   <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition">
     <scm class="hudson.plugins.git.GitSCM">

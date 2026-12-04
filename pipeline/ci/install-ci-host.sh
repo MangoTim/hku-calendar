@@ -10,7 +10,7 @@
 #   3. the Trivy cache           a named volume, shared by the scan containers
 #
 # and it provisions the controller: the security realm, the admin account,
-# the API token and the two pipeline jobs.
+# the API token and the three pipeline jobs.
 #
 # It touches NOTHING outside this host. The live demo on .104/.105 is a
 # different controller, a different registry and a different repository, and
@@ -292,7 +292,7 @@ TimeoutStartSec=300
 # --user root      the host's podman socket is srw-rw---- root root, and
 #                  nothing else can open it
 # jenkins_data     JENKINS_HOME: the jobs, the build history and the
-#                  promotion records both jobs share
+#                  promotion records the DEV and UAT jobs share
 # podman.sock      the agent drives the HOST's podman through it
 ExecStartPre=-/usr/bin/podman rm -f ${JENKINS_CONTAINER}
 ExecStart=/usr/bin/podman run --rm --name ${JENKINS_CONTAINER} \\
@@ -487,13 +487,20 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 11. The two jobs
+# 11. The three jobs
 #
-#   pipeline-uat   starts on a push to the `demo` branch. It never touches
-#                  production.
+#   pipeline-dev   starts on a push to the `demo` branch. It deploys DEV
+#                  only — the inner loop, for code that is not ready to be
+#                  tested.
+#   pipeline-uat   has NO trigger. A human starts it when the code is ready;
+#                  it deploys DEV, then UAT, then records the promotion. It
+#                  never touches production.
 #   pipeline-prod  has NO trigger. A human starts it, after the UAT test.
 #
-# Both are applied from jobs/*.xml, so the controller comes up with the
+# The first two are the SAME Jenkinsfile — they differ in one parameter,
+# DEPLOY_UAT, which is declared in the job definitions and not in the file.
+#
+# All three are applied from jobs/*.xml, so the controller comes up with the
 # jobs already there. An existing job is UPDATED rather than refused.
 #
 # The API token authenticates, but it does NOT exempt the request from CSRF
@@ -507,13 +514,21 @@ JOB_CRUMB="$(curl -fsS -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
 
 apply_job() {
     local name="$1" xml="$2"
+    # The charset on the Content-Type is not decoration. POSTing config.xml
+    # goes through a reader that takes its encoding from the REQUEST, not
+    # from the <?xml ... encoding='UTF-8'?> declaration in the file: the
+    # servlet spec's default is ISO-8859-1. A file with a UTF-8 em dash in
+    # a comment then arrives as U+0080 and the parser rejects it with
+    # "An invalid XML character (Unicode: 0x80) was found in the comment".
+    # The job files are kept pure ASCII as well, so a hand-edited copy
+    # cannot reintroduce the problem.
     if curl -fsS -o /dev/null -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
         -u "admin:${TOKEN}" "${JENKINS_URL}/job/${name}/api/json" 2>/dev/null; then
         curl -fsS -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
             -u "admin:${TOKEN}" \
             -H "${JOB_CRUMB}" \
             -X POST "${JENKINS_URL}/job/${name}/config.xml" \
-            -H "Content-Type: application/xml" \
+            -H "Content-Type: application/xml; charset=UTF-8" \
             --data-binary "@${xml}" >/dev/null
         log "job ${name}: updated"
     else
@@ -521,12 +536,13 @@ apply_job() {
             -u "admin:${TOKEN}" \
             -H "${JOB_CRUMB}" \
             -X POST "${JENKINS_URL}/createItem?name=${name}" \
-            -H "Content-Type: application/xml" \
+            -H "Content-Type: application/xml; charset=UTF-8" \
             --data-binary "@${xml}" >/dev/null
         log "job ${name}: created"
     fi
 }
 
+apply_job pipeline-dev  "${HERE}/jobs/pipeline-dev.xml"
 apply_job pipeline-uat  "${HERE}/jobs/pipeline-uat.xml"
 apply_job pipeline-prod "${HERE}/jobs/pipeline-prod.xml"
 
@@ -641,7 +657,8 @@ The CI host ${CI_HOST} is ready.
   location     ${JENKINS_PUBLIC_URL} — without it a pollSCM build has no BUILD_URL
   mail         ${SMTP_SERVER}:${SMTP_PORT}, from ${JENKINS_ADMIN_MAIL}
 
-  job pipeline-uat   a push to the \`demo\` branch starts it (pollSCM, every 5 min)
+  job pipeline-dev   a push to the \`demo\` branch starts it (pollSCM, every 5 min) — DEV only
+  job pipeline-uat   no trigger — a human starts it, then it deploys UAT and records the promotion
   job pipeline-prod  no trigger — a human starts it after the UAT test
 
 The pipeline's SSH key for Ansible:

@@ -1,0 +1,107 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  The DEV job of the INDEPENDENT lab (192.168.147.110).
+
+  It is the INNER LOOP: a push to the `demo` branch starts it, and it
+  deploys DEV only. The UAT deployment is a separate, deliberate step - a
+  human starts `pipeline-uat` when the code is ready to be tested.
+
+      SCM         Git | https://github.com/MangoTim/hku-calendar.git
+      Branch      */demo
+      Credentials NONE - the repository is public on GitHub
+      Script Path pipeline/Jenkinsfile  - the SAME file as pipeline-uat
+
+  It runs the SAME Jenkinsfile as the UAT job. The two differ in exactly
+  one thing: the DEPLOY_UAT parameter, which is false here and true in
+  pipeline-uat.xml. With it false, the 'Deploy UAT' and 'Record Promotion'
+  stages are skipped, and the build ends after 'Deploy DEV'.
+
+  Why the parameter is declared HERE and not in a `parameters` block of the
+  Jenkinsfile: a Declarative `parameters` block is re-applied on EVERY run,
+  so it would reset this job's default back to true the first time the job
+  ran, and the DEV job would start deploying UAT again.
+
+  Why the trigger is declared HERE and not in a `triggers` block of the
+  Jenkinsfile: the same rule, one level up. A Declarative `triggers` block
+  is applied to whatever job runs that file, so it would give the UAT job
+  a trigger as well - and then both jobs would build on every push, twice
+  over, and both would deploy DEV to the same host at the same time.
+
+  The trigger is pollSCM rather than a webhook: the controller's only
+  public URL is an ephemeral tunnel whose hostname changes on every
+  restart, so there is no stable address for a webhook to post to.
+  pollSCM polls the job's own SCM over HTTPS and starts a build when the
+  `demo` branch moves. It is a core Jenkins trigger, so there is no plugin
+  to keep installed.
+-->
+<flow-definition>
+  <actions>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobAction/>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+      <jobProperties>
+        <string>org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty</string>
+        <string>jenkins.model.BuildDiscarderProperty</string>
+      </jobProperties>
+      <triggers>
+        <string>hudson.triggers.SCMTrigger</string>
+      </triggers>
+      <parameters/>
+      <options/>
+    </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+  </actions>
+  <description>HKU ENGG Intranet, DEV job of the independent lab: code scan, build, push to the registry on .110:8082, image scan, deploy DEV (.110:8096 / engg_intranet_dev) - and nothing else. A push to the `demo` branch starts it. UAT is a separate job that a human starts.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <jenkins.model.BuildDiscarderProperty>
+      <strategy class="hudson.tasks.LogRotator">
+        <daysToKeep>-1</daysToKeep>
+        <numToKeep>10</numToKeep>
+        <artifactDaysToKeep>-1</artifactDaysToKeep>
+        <artifactNumToKeep>-1</artifactNumToKeep>
+        <removeLastBuild>false</removeLastBuild>
+      </strategy>
+    </jenkins.model.BuildDiscarderProperty>
+    <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+      <abortPrevious>false</abortPrevious>
+    </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.BooleanParameterDefinition>
+          <name>DEPLOY_UAT</name>
+          <description>Deploy to UAT and record the promotion. It is FALSE in this job: the DEV job deploys DEV only. The UAT job carries it as true.</description>
+          <defaultValue>false</defaultValue>
+        </hudson.model.BooleanParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+    <org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+      <triggers>
+        <hudson.triggers.SCMTrigger>
+          <spec>H/5 * * * *</spec>
+          <ignorePostCommitHooks>false</ignorePostCommitHooks>
+        </hudson.triggers.SCMTrigger>
+      </triggers>
+    </org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition">
+    <scm class="hudson.plugins.git.GitSCM">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>https://github.com/MangoTim/hku-calendar.git</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/demo</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>pipeline/Jenkinsfile</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>

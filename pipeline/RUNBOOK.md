@@ -1,6 +1,6 @@
 # RUNBOOK — the HKU ENGG Intranet pipeline
 
-Operating notes for the two jobs: how to run them, how to read a failure, how
+Operating notes for the three jobs: how to run them, how to read a failure, how
 to check a site, how to roll back.
 
 The *design* is in [`README.md`](README.md) — the stages, the topology and the
@@ -30,6 +30,38 @@ one-time host setup. This file is the day-two document.
 
 ## 2. Running a build
 
+There are **three jobs**, and they are not three pipelines — two of them run
+the *same* Jenkinsfile and differ in one parameter.
+
+| Job | Started by | Runs | Deploys |
+|---|---|---|---|
+| `pipeline-dev` | **a push** to the `demo` branch (pollSCM, every 5 min) | `pipeline/Jenkinsfile` with `DEPLOY_UAT = false` | **DEV only** |
+| `pipeline-uat` | **a human** — *Build Now* | the same Jenkinsfile with `DEPLOY_UAT = true` | DEV, then **UAT**, then writes the promotion record |
+| `pipeline-prod` | **a human** — *Build with Parameters*, after the UAT test | `pipeline/Jenkinsfile.prod` | **PROD**, after a manual approval |
+
+A push starts the DEV job and **only** the DEV job. The UAT job has no
+trigger at all, so the promotion record — the thing production is promoted
+from — only ever changes when a human has looked at UAT.
+
+### The DEV job
+
+You do not normally run it. A push to `demo` starts it, and the `pollSCM`
+trigger notices within five minutes. It runs the whole CI band — code scan,
+build, push to the registry, image scan — and then deploys **DEV** and stops.
+**UAT is not touched, and no promotion record is written.**
+
+To run it by hand, open the job **`pipeline-dev`** and press *Build Now*.
+
+The DEV site is `http://192.168.147.110:8096` — the same host the CI runs on.
+It is the disposable one: the only database a build can reach is the DEV
+database.
+
+**The DEV job's image tag ends in `-dev`** — `v1.1.28102601-dev`. Build
+numbers are per job, so `pipeline-dev #1` and `pipeline-uat #1` are both
+"1", and without the suffix the two jobs would mint the *same* tag for
+*different* bytes and the second push would overwrite the first in the
+registry. The tag the promotion record names is the untagged one.
+
 ### The UAT job
 
 1. Open Jenkins at `http://192.168.147.110:8081`.
@@ -38,8 +70,8 @@ one-time host setup. This file is the day-two document.
    `MangoTim/hku-calendar` and clones the application at the pinned ref
    (`APP_REF`, currently the tag `demo-v1.0.1`).
 
-   A push to `demo` starts the same run without the button — the job's
-   `pollSCM` trigger notices within five minutes.
+   **No push starts this job.** The `pollSCM` trigger lives in the DEV job's
+   definition only.
 4. The build runs through the scans, deploys **DEV**, deploys **UAT**, writes
    the promotion record and **ends there**. Nothing was deployed to production.
 5. Open the UAT site — `http://192.168.147.111:8097` — and try it. This is
@@ -66,11 +98,32 @@ that is the whole point of the gate.
 
 **A push never starts the PROD job.** It has no trigger at all.
 
+### Two jobs, one CI band
+
+The DEV job and the UAT job run the same CI band, and they can run it at the
+same time — a push starts the DEV job while a human is running the UAT job.
+Four things would have collided, and each has its own answer:
+
+| Thing | The answer |
+|---|---|
+| container names (`hku-trivy-1`) | every container is named `...-${JOB_NAME}-${BUILD_NUMBER}` |
+| the verify ports | the UAT job takes 8094 / 55432, the DEV job takes 8095 / 55433 |
+| the image tag | the DEV job's tag ends in `-dev` |
+| the DEV host | the DEV deploy takes a file lock (`flock`) on `/var/jenkins_home/locks/intranet-dev-deploy.lock` |
+
+The lock is a file, not a Jenkins lock step: there is no `lock` step on this
+controller, and both jobs run in the same container on the same volume, so a
+file lock is a real lock. A build that cannot take it within 20 minutes fails
+with *"another build has been deploying DEV for 20 minutes"*.
+
 ### The notification
 
-Both jobs end with an `emailext` step, so the promotion is announced by mail:
-`✅ PROD promotion #<n> PASSED` with the image, the digest and the UAT build
-it came from, and `❌ PROD promotion #<n> FAILED` with the console link.
+All three jobs end with an `emailext` step, so the promotion is announced by
+mail: `✅ PROD promotion #<n> PASSED` with the image, the digest and the UAT
+build it came from, and `❌ PROD promotion #<n> FAILED` with the console link.
+The DEV and UAT jobs send `✅ DEV build #<n> PASSED` / `✅ UAT build #<n>
+PASSED` — the subject says which one ran, because a DEV-only build never
+touches UAT.
 
 The controller on `.110` has **no mail relay of its own**, so the mail account
 has to be pointed at a relay that can reach the corporate MX:
@@ -146,7 +199,11 @@ re-gates the old code; the direct deploy above is the quick path.
 
 ## 5. What each gate blocks, and what it looks like
 
-### Job `pipeline-uat`
+### Jobs `pipeline-dev` and `pipeline-uat`
+
+Both run the same file, so both go through the same gates. The DEV job stops
+after `Deploy DEV` — `Deploy UAT` and `Record Promotion` are skipped — so
+the last two rows below only apply to the UAT job.
 
 | Stage | Fails when | What you see |
 |---|---|---|
@@ -156,8 +213,13 @@ re-gates the old code; the direct deploy above is the quick path.
 | `Image Scan` | Trivy finds a HIGH/CRITICAL misconfiguration in the Containerfile, the built image runs as root, Trivy finds a CRITICAL, or the vulnerability report cannot be written | the Trivy config table, the `image user:` line, the Trivy table, or the report error |
 | `Deploy & Verify` | the image does not start on the CI host | the container log |
 | `Deploy DEV` | the env file is missing, the port does not open, or the readiness endpoint names the wrong database | the Ansible failure, naming the path or the database |
-| `Deploy UAT` | the same, on `.111` | the Ansible failure |
-| `Record Promotion` | the promotion directory cannot be written | the mkdir/cp failure |
+| `Deploy UAT` *(UAT job only)* | the same, on `.111` | the Ansible failure |
+| `Record Promotion` *(UAT job only)* | the promotion directory cannot be written | the mkdir/cp failure |
+
+The DEV job's `Deploy DEV` waits for the file lock first. A build that cannot
+take it within 20 minutes fails with *"another build has been deploying DEV
+for 20 minutes"* — that is a symptom of a stuck build on the other side, not
+of this one.
 
 ### Job `pipeline-prod`
 
@@ -210,6 +272,11 @@ clean scan. The same rule the two scope scripts follow.
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| a push built **both** jobs, and UAT was overwritten | the Jenkinsfile still carries a `triggers { pollSCM }` block — it applies to every job that runs the file | the trigger belongs in the *job* definition, not in the Jenkinsfile: `pipeline/ci/jobs/pipeline-dev.xml` carries it, `pipeline-uat.xml` does not. Remove the `triggers` block from the Jenkinsfile and re-apply the job definitions (`install-ci-host.sh` does it) |
+| the UAT job deployed DEV and UAT when it should have deployed DEV only | the `DEPLOY_UAT` parameter was not applied to the job | the parameter lives in the job definition (`pipeline/ci/jobs/*.xml`), not in a `parameters` block in the Jenkinsfile — a Declarative `parameters` block is re-applied on every run. Re-apply the job definitions |
+| `another build has been deploying DEV for 20 minutes` | the DEV deploy lock is held by a build that died | the lock is released when that shell exits. If the build is still running, wait for it; if it is gone, the lock file is harmless — `flock` releases it when the process ends, and the next build takes it |
+| `name already in use` from a `podman run` in a build | a container of that name is still there — from a previous build, or from the other job | the names carry the job name (`hku-trivy-fs-pipeline-dev-12`), so the two jobs cannot collide with each other. A leftover from a *failed* build is removed by the `post` block; if one is stuck, `podman rm -f <name>` on the CI host |
+| `address already in use` in *Deploy & Verify* | the verify port is taken — by the other job, or by a leftover container | the UAT job takes 8094/55432 and the DEV job 8095/55433. Check `ss -lntp` on the CI host |
 | `ansible-playbook: not found` in the build | the agent image was rebuilt without ansible | the tools are baked into `hku-jenkins-with-podman:latest` — rebuild it with `pipeline/ci/Containerfile.jenkins` |
 | `Permission denied (publickey)` in the deploy stage | the SSH key is missing from the agent's volume | `podman cp /etc/hku-ci/ssh/id_intranet_lab_rsa hku-jenkins:/var/jenkins_home/.ssh/` then `chmod 600` |
 | `Environment file ... does not exist` | the site has no env file | run `sites/<env>/install.sh` on the host — it creates it. The secrets never travel through Jenkins |
@@ -303,8 +370,9 @@ setup — each site host*.
 
 | | |
 |---|---|
-| the UAT pipeline | [`Jenkinsfile`](Jenkinsfile) |
+| the DEV and UAT pipeline | [`Jenkinsfile`](Jenkinsfile) — one file, two jobs, one parameter (`DEPLOY_UAT`) between them |
 | the production pipeline | [`Jenkinsfile.prod`](Jenkinsfile.prod) |
+| the job definitions | [`ci/jobs/`](ci/jobs/) — `pipeline-dev.xml`, `pipeline-uat.xml`, `pipeline-prod.xml`. The trigger and the `DEPLOY_UAT` parameter live here, not in the Jenkinsfile |
 | the CI host installer | [`ci/install-ci-host.sh`](ci/install-ci-host.sh) — the CI host's own README is in [`ci/README.md`](ci/README.md) |
 | the site installers | [`../sites/`](../sites) — one bundle per environment, one script per host |
 | the promotion records | `/var/jenkins_home/promotions/intranet/` on the controller — `uat-<n>.env` and `latest.env` |
