@@ -31,7 +31,7 @@
       <options/>
     </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
   </actions>
-  <description>HKU ENGG Intranet production of the independent lab: load the UAT promotion record, verify it, MANUAL APPROVAL, deploy PROD (.112:8093 / engg_intranet). No trigger - a human starts it.</description>
+  <description>HKU ENGG Intranet production of the independent lab: load the UAT promotion record, verify it, MANUAL APPROVAL, deploy PROD (.112:8095 / engg_intranet). No trigger - a human starts it.</description>
   <keepDependencies>false</keepDependencies>
   <properties>
     <jenkins.model.BuildDiscarderProperty>

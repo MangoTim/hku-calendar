@@ -5,10 +5,10 @@ One folder, one virtual machine. Copy this folder to the PROD VM, run
 deploy the application into it.
 
     HOST      192.168.147.112
-    USER      rhai
-    PORT      8093
+    USER      prod
+    PORT      8095
     DATABASE  engg_intranet   (role engg_prod) on 127.0.0.1 — this host's own PostgreSQL
-    ENV FILE  /home/rhai/hku-intranet/env.list   (mode 0600)
+    ENV FILE  /home/prod/hku-intranet/env.list   (mode 0600)
 
 ## What is in this folder
 
@@ -70,9 +70,9 @@ Check the database:
 
 ## The secrets
 
-    /home/rhai/hku-intranet/env.list   the application's environment file — the database
+    /home/prod/hku-intranet/env.list   the application's environment file — the database
                       password, the Entra client secret, the cookie secret
-    /home/rhai/hku-intranet/db.env    the database's own bootstrap — the superuser password
+    /home/prod/hku-intranet/db.env    the database's own bootstrap — the superuser password
 
 Both are mode 0600 and both stay on this host. Neither is ever copied from
 another site, and neither ever travels through Jenkins.

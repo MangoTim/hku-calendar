@@ -331,7 +331,7 @@ def build() -> Presentation:
           name="UAT containers host")
     uat_rows = [("jenkins", "the CI controller", ":8081"),
                  ("registry", "holds the built image", ":8082"),
-                 ("intranet-uat", "the intranet app", ":8097")]
+                 ("intranet-uat", "the intranet app", ":8095")]
     uat_geo = [(302, 38.5, 542.9, 235.6, 784.5, 27.5),
                (323, 44.0, 548.4, 230.1, 784.5, 27.5),
                (344, 66.0, 570.4, 208.1, 784.5, 27.5)]
@@ -409,7 +409,7 @@ def build() -> Presentation:
           name="PROD container intranet")
     label(slide, 1134, 293, 230.1, 13, "the intranet app", size=10, color=GREY,
           name="PROD container desc intranet")
-    label(slide, 1370.1, 294, 27.5, 13, ":8093", size=10, font=MONO, bold=True,
+    label(slide, 1370.1, 294, 27.5, 13, ":8095", size=10, font=MONO, bold=True,
           color=BLUE, name="PROD container port intranet")
     label(slide, 1084, 316, 313.6, 12.1,
           "nothing else on this host — no CI, no registry, no scanner",

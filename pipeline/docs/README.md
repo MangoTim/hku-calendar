@@ -40,3 +40,32 @@ for what the pipeline does, and the picture is how it is explained.
   That is the picture of the whole point: UAT is on the candidate version
   being tested, PROD is still on the version that was approved last. The two
   carry the same tag only after the same bytes are promoted.
+
+## The documents
+
+| File | What it is |
+|------|------------|
+| `SETUP-CHEATSHEET.md` → `SETUP-CHEATSHEET.docx` | **the build sheet** — Step 0 to Step 21, from three bare VMs to a running DEV, UAT and PROD |
+| `FROM-ZERO.md` → `FROM-ZERO.docx` | the day-one guide — the same path, with the reasoning and the trap table |
+| `COMMAND-SHEET.md` → `COMMAND-SHEET.docx` | the operating sheet — every command, in order, for `.110` / `.111` / `.112` |
+| `UBUNTU-DEPLOY.md` → `UBUNTU-DEPLOY.docx` | the Ubuntu 24.04 platform layer — every value to type into vSphere, the installer and the first-boot console, then the DEV / UAT / PROD use case |
+
+The `.docx` files are **generated**. The `.md` is the source of truth; edit it
+and re-run the builder. Never edit the `.docx` by hand.
+
+```bash
+cd docs
+python build_docx.py SETUP-CHEATSHEET.md   # -> SETUP-CHEATSHEET.docx
+python build_docx.py FROM-ZERO.md         # -> FROM-ZERO.docx
+python build_docx.py COMMAND-SHEET.md     # -> COMMAND-SHEET.docx
+python build_docx.py UBUNTU-DEPLOY.md     # -> UBUNTU-DEPLOY.docx
+python verify_docx.py                     # zip validity, code overflow, content coverage
+```
+
+The builder reads the cover from HTML comments at the top of the `.md`:
+
+```
+<!-- cover-title: HKU ENGG Intranet -->
+<!-- cover-subtitle: Command Sheet — .110 / .111 / .112 -->
+<!-- cover-meta: Hosts | 192.168.147.110 (DEV + CI) · .111 (UAT) · .112 (PROD) -->
+```

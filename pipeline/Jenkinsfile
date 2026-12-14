@@ -205,9 +205,9 @@
 //           SSO_COOKIE_SECRET is NOT optional: the server refuses to start in
 //           production mode without it.
 //
-//        b) On every site host: python3.9 (the inventory pins it — RHEL 8
-//           ships 3.6, which ansible-core >= 2.15 rejects), the pipeline's
-//           SSH key in the site's ~/.ssh/authorized_keys,
+//        b) On every site host: python3 (the inventory pins
+//           /usr/bin/python3 — Ubuntu 26.04 has no python3.9 package), the
+//           pipeline's SSH key in the site's ~/.ssh/authorized_keys,
 //           `loginctl enable-linger <user>` so the systemd user manager
 //           survives a reboot, and the port open:
 //             firewall-cmd --permanent --add-port=<port>/tcp
@@ -283,7 +283,8 @@
 //        PostgreSQL on the CI host, on ports of their own. Two jobs doing
 //        that at the same time would collide on the port ("address already
 //        in use"), so each job has its own pair: 8094/55432 for the UAT job
-//        and 8095/55433 for the DEV job.
+//        and 8096/55433 for the DEV job. (8095 is the SITE port, on all
+//        three hosts — the verify container must stay off it.)
 //
 //     3. THE IMAGE TAG.
 //        `v<major>.<minor>.<DDMMYY><NN>` uses the build number, and two jobs
@@ -310,10 +311,10 @@
 //   and then describe it for the promotion:
 //
 //     Deploy DEV (Database & Application)
-//        ansible -> .110:8096, its own database engg_intranet_dev, and the
+//        ansible -> .110:8095, its own database engg_intranet_dev, and the
 //        readiness check proves which database it is connected to
 //     Deploy UAT (Database & Application)
-//        ansible -> .111:8097, its own database engg_intranet_uat, and the
+//        ansible -> .111:8095, its own database engg_intranet_uat, and the
 //        readiness check proves which database it is connected to
 //     Record Promotion
 //        writes down WHAT was deployed — image, digest, app commit, UAT
@@ -405,7 +406,15 @@
 //   frontend node_modules at all. See "Why a separate code-scan stage?".
 //
 //   Note: the Trivy database (~100 MB) is downloaded on the first run and is
-//   then cached in the existing trivy-cache volume.
+//   then cached in a volume of its own — `trivy-cache-<JOB_NAME>`, so the two
+//   jobs never share it.
+//
+//   Why per job and not one shared volume: Trivy takes a lock on its cache,
+//   and a second scan that finds the lock taken waits for it and then gives
+//   up: "cache may be in use by another process: timeout". That is not a
+//   code fault — it is the DEV job and the UAT job scanning at the same
+//   time, which the design allows on purpose. One cache per job means they
+//   can scan side by side; the cost is a second ~100 MB download.
 // ---------------------------------------------------------------------------
 // Image version tags
 //
@@ -628,15 +637,17 @@ pipeline {
         // host-side path of the same directory the scans have to read.
         JENKINS_VOLUME_PATH = '/var/lib/containers/storage/volumes/jenkins_data/_data'
 
-        // 8093 is the live production port (container "hku-intranet"); the
-        // verify container uses 8094 so it cannot collide with it.
+        // 8095 is the port every SITE is served on (DEV, UAT and PROD all
+        // use it, so the demo audience types one URL). The verify container
+        // must therefore NOT be on 8095 — it boots on the CI host, which is
+        // also the DEV host, and would collide with the DEV site.
         //
         // These are the UAT job's defaults. The DEV job overrides both of
         // them in the 'Resolve Version' stage, because the two jobs boot
         // their verify container on the SAME CI host and a port can only be
         // taken once:
         //     pipeline-uat   8094 / 55432
-        //     pipeline-dev   8095 / 55433
+        //     pipeline-dev   8096 / 55433
         VERIFY_PORT   = '8094'
 
         // The throwaway PostgreSQL the verify stage boots on the CI host.
@@ -661,12 +672,17 @@ pipeline {
         // Each site gets its own port and — the part that matters — its OWN
         // DATABASE and its OWN database role, so a UAT session never touches
         // production data even though all three databases are PostgreSQL.
+        //
+        // The PORT is the same on all three hosts — 8095 — so the demo
+        // audience types one URL and only the host part changes. What keeps
+        // the three apart is the container name, the environment file and
+        // the database, not the port.
         DEV_HOST      = '192.168.147.110'
-        DEV_PORT      = '8096'
+        DEV_PORT      = '8095'
         DEV_DB        = 'engg_intranet_dev'
 
         UAT_HOST      = '192.168.147.111'
-        UAT_PORT      = '8097'
+        UAT_PORT      = '8095'
         UAT_DB        = 'engg_intranet_uat'
 
         // The pipeline's own repository — the one this Jenkinsfile lives in.
@@ -893,8 +909,31 @@ pipeline {
                     // host, and a port that is already taken fails the build
                     // with "address already in use". So each job gets a pair
                     // of its own.
-                    env.VERIFY_PORT    = isDevJob ? '8095' : '8094'
+                    env.VERIFY_PORT    = isDevJob ? '8096' : '8094'
                     env.VERIFY_DB_PORT = isDevJob ? '55433' : '55432'
+
+                    // The DEV-only switch, resolved ONCE and used by every
+                    // stage that has to know whether this run may touch UAT:
+                    // the 'Deploy UAT' stage, the 'Record Promotion' stage
+                    // and the closing email.
+                    //
+                    // The parameter comes from the JOB definition —
+                    // pipeline-dev.xml carries it as false, pipeline-uat.xml
+                    // as true. It is NULL when the job carries no such
+                    // parameter at all, and the safe answer is NOT the same
+                    // for both jobs: pipeline-dev must never reach UAT, and
+                    // pipeline-uat must. So the fallback follows the JOB,
+                    // not the file.
+                    //
+                    // (Before this, a missing parameter meant "deploy UAT"
+                    // for every job — and the DEV job deploying UAT is
+                    // exactly the fault this split was written to stop.
+                    // The failure was silent: the build went green and
+                    // overwrote the promotion record with bytes nobody had
+                    // tested.)
+                    env.DEPLOY_UAT_EFFECTIVE = (params.DEPLOY_UAT == null)
+                        ? (isDevJob ? 'false' : 'true')
+                        : params.DEPLOY_UAT.toString()
 
                     def base = sh(script: "tr -d ' \\n' < app/VERSION", returnStdout: true).trim()
                     def day  = sh(script: "TZ=Asia/Hong_Kong date +%d%m%y", returnStdout: true).trim()
@@ -908,6 +947,7 @@ pipeline {
                     echo "Image version : ${env.IMAGE_VERSION}"
                     echo "Full image ref: ${env.FULL_IMAGE}"
                     echo "Verify ports  : ${env.VERIFY_PORT} (app) / ${env.VERIFY_DB_PORT} (db)"
+                    echo "Deploy UAT    : ${env.DEPLOY_UAT_EFFECTIVE}"
                 }
             }
         }
@@ -925,14 +965,16 @@ pipeline {
                     # 1. Trivy — hardcoded secrets in the SOURCE TREE.
                     #    `trivy fs` walks a directory. It needs no image and no
                     #    container runtime socket, only the Trivy database
-                    #    (cached in the trivy-cache volume after the first run).
+                    #    (cached in the trivy-cache-<JOB_NAME> volume after the
+                    #    first run — one per job, so two jobs can scan at the
+                    #    same time without fighting over the cache lock).
                     #    HARD GATE: --exit-code 1 turns any detected secret into
                     #    a build failure.
                     # ------------------------------------------------------------------
                     SECRET_RC=0
                     podman run --rm --name hku-trivy-fs-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
@@ -962,7 +1004,7 @@ pipeline {
                     # ------------------------------------------------------------------
                     podman run --rm --name hku-trivy-fs-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
@@ -1308,7 +1350,7 @@ pipeline {
                     CONFIG_RC=0
                     podman run --rm --name hku-trivy-config-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
                         config \
@@ -1397,7 +1439,7 @@ pipeline {
                     podman run --rm --name hku-trivy-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln,secret \
@@ -1456,7 +1498,7 @@ pipeline {
                     podman run --rm --name hku-trivy-os-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1480,7 +1522,7 @@ pipeline {
                     podman run --rm --name hku-trivy-os-high-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1509,7 +1551,7 @@ pipeline {
                     podman run --rm --name hku-trivy-os-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1823,13 +1865,12 @@ pipeline {
             //
             // The DEV-only switch. The parameter comes from the JOB
             // definition — pipeline-dev.xml carries it as false,
-            // pipeline-uat.xml as true — and a job that has no such parameter
-            // at all deploys UAT, which is what this file has always done.
+            // pipeline-uat.xml as true — and a job that carries no such
+            // parameter falls back to what its OWN job is for: pipeline-dev
+            // stays on DEV, pipeline-uat deploys UAT.
             when {
                 expression {
-                    return params.DEPLOY_UAT == null
-                        ? true
-                        : params.DEPLOY_UAT.toString().toBoolean()
+                    return env.DEPLOY_UAT_EFFECTIVE.toBoolean()
                 }
             }
             steps {
@@ -1902,9 +1943,7 @@ pipeline {
             // has looked at UAT.
             when {
                 expression {
-                    return params.DEPLOY_UAT == null
-                        ? true
-                        : params.DEPLOY_UAT.toString().toBoolean()
+                    return env.DEPLOY_UAT_EFFECTIVE.toBoolean()
                 }
             }
             steps {
@@ -2026,11 +2065,10 @@ UAT_DB=${env.UAT_DB}
                 // touched UAT.
                 //
                 // The parameter is the same switch the 'Deploy UAT' stage
-                // uses, and a job that has no such parameter at all deploys
-                // UAT, which is what this file has always done.
-                def deployedUat = (params.DEPLOY_UAT == null)
-                    ? true
-                    : params.DEPLOY_UAT.toString().toBoolean()
+                // uses, and a job that carries no such parameter falls back
+                // to what its OWN job is for: pipeline-dev says it deployed
+                // DEV only, pipeline-uat says it deployed UAT.
+                def deployedUat = env.DEPLOY_UAT_EFFECTIVE.toBoolean()
                 def scope = deployedUat ? 'UAT' : 'DEV'
 
                 def uatLine = deployedUat

@@ -7,7 +7,7 @@
 //
 // It is also a foot-gun for a POC: a browser DISCARDS a `Secure` cookie it
 // receives over http://, so on a plain-HTTP deployment (the reference run
-// command binds port 8093 with no proxy in front) the sign-in appears to
+// command binds port 8095 with no proxy in front) the sign-in appears to
 // succeed, the cookie is dropped, and every subsequent admin request comes
 // back 401 "admin session required". The symptom looks like a broken
 // authorisation check rather than a transport detail.

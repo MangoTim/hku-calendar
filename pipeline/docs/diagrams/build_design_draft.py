@@ -319,13 +319,13 @@ ENV_CHIPS = {
 UAT_CONTAINERS = [
     ("jenkins", "the CI controller", ":8081"),
     ("registry", "holds the built image", ":8082"),
-    ("intranet-uat", "the intranet app", ":8097"),
+    ("intranet-uat", "the intranet app", ":8095"),
 ]
 UAT_CONTAINER_NOTE = ("build-only, removed after every build: "
                       "trivy &middot; bun audit &middot; the verify container")
 
 PROD_CONTAINERS = [
-    ("intranet", "the intranet app", ":8093"),
+    ("intranet", "the intranet app", ":8095"),
 ]
 PROD_CONTAINER_NOTE = ("nothing else on this host &mdash; no CI, "
                        "no registry, no scanner")

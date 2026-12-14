@@ -21,9 +21,9 @@ one-time host setup. This file is the day-two document.
 | Jenkins | `http://192.168.147.110:8081` |
 | image registry | `http://192.168.147.110:8082` |
 | scanner | Trivy, Apache-2.0, run in the build — no console, no account |
-| DEV site | `http://192.168.147.110:8096` |
-| UAT site | `http://192.168.147.111:8097` |
-| PROD site | `http://192.168.147.112:8093` |
+| DEV site | `http://192.168.147.110:8095` |
+| UAT site | `http://192.168.147.111:8095` |
+| PROD site | `http://192.168.147.112:8095` |
 | databases | **one per host**, on `127.0.0.1:5432` — `engg_intranet_dev`, `engg_intranet_uat`, `engg_intranet` |
 | pipeline repo | `https://github.com/MangoTim/hku-calendar.git`, branch `demo` (public — no credential) |
 | application repo | the same repository, pinned at the tag `demo-v1.0.1` |
@@ -52,7 +52,7 @@ build, push to the registry, image scan — and then deploys **DEV** and stops.
 
 To run it by hand, open the job **`pipeline-dev`** and press *Build Now*.
 
-The DEV site is `http://192.168.147.110:8096` — the same host the CI runs on.
+The DEV site is `http://192.168.147.110:8095` — the same host the CI runs on.
 It is the disposable one: the only database a build can reach is the DEV
 database.
 
@@ -74,7 +74,7 @@ registry. The tag the promotion record names is the untagged one.
    definition only.
 4. The build runs through the scans, deploys **DEV**, deploys **UAT**, writes
    the promotion record and **ends there**. Nothing was deployed to production.
-5. Open the UAT site — `http://192.168.147.111:8097` — and try it. This is
+5. Open the UAT site — `http://192.168.147.111:8095` — and try it. This is
    the human test, and there is no clock on it: it can take an hour or a day.
 
 ### The production job
@@ -107,7 +107,7 @@ Four things would have collided, and each has its own answer:
 | Thing | The answer |
 |---|---|
 | container names (`hku-trivy-1`) | every container is named `...-${JOB_NAME}-${BUILD_NUMBER}` |
-| the verify ports | the UAT job takes 8094 / 55432, the DEV job takes 8095 / 55433 |
+| the verify ports | the UAT job takes 8094 / 55432, the DEV job takes 8096 / 55433 |
 | the image tag | the DEV job's tag ends in `-dev` |
 | the DEV host | the DEV deploy takes a file lock (`flock`) on `/var/jenkins_home/locks/intranet-dev-deploy.lock` |
 
@@ -149,9 +149,9 @@ URL**, which is what puts `BUILD_URL` in the build's environment; without it a
 ## 3. Checking a site
 
 ```bash
-curl -s http://192.168.147.110:8096/health/ready         # DEV  -> {"status":"ok","db":"ok","database":"engg_intranet_dev"}
-curl -s http://192.168.147.111:8097/health/ready         # UAT  -> {"status":"ok","db":"ok","database":"engg_intranet_uat"}
-curl -s http://192.168.147.112:8093/health/ready         # PROD -> {"status":"ok","db":"ok","database":"engg_intranet"}
+curl -s http://192.168.147.110:8095/health/ready         # DEV  -> {"status":"ok","db":"ok","database":"engg_intranet_dev"}
+curl -s http://192.168.147.111:8095/health/ready         # UAT  -> {"status":"ok","db":"ok","database":"engg_intranet_uat"}
+curl -s http://192.168.147.112:8095/health/ready         # PROD -> {"status":"ok","db":"ok","database":"engg_intranet"}
 ```
 
 The database name in `/health/ready` is the quickest proof that DEV, UAT and
@@ -168,7 +168,7 @@ On the hosts themselves:
 ```bash
 ssh dev@192.168.147.110  'systemctl --user status hku-intranet-dev.service; podman images'
 ssh uat@192.168.147.111  'systemctl --user status hku-intranet-uat.service; podman images'
-ssh rhai@192.168.147.112 'systemctl --user status hku-intranet.service;     podman images'
+ssh prod@192.168.147.112 'systemctl --user status hku-intranet.service;     podman images'
 ```
 
 The image reference in `podman images` must match the tag the approval
@@ -276,7 +276,7 @@ clean scan. The same rule the two scope scripts follow.
 | the UAT job deployed DEV and UAT when it should have deployed DEV only | the `DEPLOY_UAT` parameter was not applied to the job | the parameter lives in the job definition (`pipeline/ci/jobs/*.xml`), not in a `parameters` block in the Jenkinsfile — a Declarative `parameters` block is re-applied on every run. Re-apply the job definitions |
 | `another build has been deploying DEV for 20 minutes` | the DEV deploy lock is held by a build that died | the lock is released when that shell exits. If the build is still running, wait for it; if it is gone, the lock file is harmless — `flock` releases it when the process ends, and the next build takes it |
 | `name already in use` from a `podman run` in a build | a container of that name is still there — from a previous build, or from the other job | the names carry the job name (`hku-trivy-fs-pipeline-dev-12`), so the two jobs cannot collide with each other. A leftover from a *failed* build is removed by the `post` block; if one is stuck, `podman rm -f <name>` on the CI host |
-| `address already in use` in *Deploy & Verify* | the verify port is taken — by the other job, or by a leftover container | the UAT job takes 8094/55432 and the DEV job 8095/55433. Check `ss -lntp` on the CI host |
+| `address already in use` in *Deploy & Verify* | the verify port is taken — by the other job, or by a leftover container | the UAT job takes 8094/55432 and the DEV job 8096/55433. Check `ss -lntp` on the CI host |
 | `ansible-playbook: not found` in the build | the agent image was rebuilt without ansible | the tools are baked into `hku-jenkins-with-podman:latest` — rebuild it with `pipeline/ci/Containerfile.jenkins` |
 | `Permission denied (publickey)` in the deploy stage | the SSH key is missing from the agent's volume | `podman cp /etc/hku-ci/ssh/id_intranet_lab_rsa hku-jenkins:/var/jenkins_home/.ssh/` then `chmod 600` |
 | `Environment file ... does not exist` | the site has no env file | run `sites/<env>/install.sh` on the host — it creates it. The secrets never travel through Jenkins |

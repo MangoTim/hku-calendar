@@ -6,7 +6,7 @@ deploy the application into it.
 
     HOST      192.168.147.111
     USER      uat
-    PORT      8097
+    PORT      8095
     DATABASE  engg_intranet_uat   (role engg_uat) on 127.0.0.1 — this host's own PostgreSQL
     ENV FILE  /home/uat/hku-intranet/env.list   (mode 0600)
 

@@ -3,8 +3,8 @@
 #
 # Design notes — the same house rules as the RHEL MCP pipeline:
 #   * No `become` anywhere. The site is driven as its own non-root user
-#     (`rhai`) with rootless podman, so no sudo password is ever needed and
-#     the deploy user does not need to be in the wheel group.
+#     (`dev` / `uat` / `prod`) with rootless podman, so no sudo password is
+#     ever needed and the deploy user does not need to be in the wheel group.
 #   * The container runs from a systemd USER unit, so it starts on boot and is
 #     supervised, but nothing needs root to manage it.
 #   * The image is PULLED from the registry, not copied as a tarball: the
@@ -84,10 +84,10 @@
 # ----- The backups directory ------------------------------------------------
 #
 # The container runs as uid 1000 (`bun`). Under rootless podman that uid is
-# mapped into a subuid range — on this host `rhai` owns 165536:65536, so the
-# container's uid 1000 is host uid 166535 — and the host directory has to be
-# writable by anyone, because the RUNBOOK sanctions 0777 for rootless
-# installs (Section 4.4).
+# mapped into a subuid range — on these hosts the site user owns
+# 100000:65536, so the container's uid 1000 is host uid 101000 — and the host
+# directory has to be writable by anyone, because the RUNBOOK sanctions 0777
+# for rootless installs (Section 4.4).
 #
 # But the directory is usually created BY the container, which then owns it as
 # the mapped uid. The deploy user does not own it and cannot chmod it, and

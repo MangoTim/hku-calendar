@@ -35,9 +35,9 @@ or supplied by the operator.
 
 ## The three hosts
 
-        dev   192.168.147.110  user dev   port 8096  engg_intranet_dev (role engg_dev)  — its own PostgreSQL on the host
-    uat   192.168.147.111  user uat   port 8097  engg_intranet_uat (role engg_uat)  — its own PostgreSQL on the host
-    prod  192.168.147.112  user rhai  port 8093  engg_intranet (role engg_prod)  — its own PostgreSQL on the host
+        dev   192.168.147.110  user dev   port 8095  engg_intranet_dev (role engg_dev)  — its own PostgreSQL on the host
+    uat   192.168.147.111  user uat   port 8095  engg_intranet_uat (role engg_uat)  — its own PostgreSQL on the host
+    prod  192.168.147.112  user prod  port 8095  engg_intranet (role engg_prod)  — its own PostgreSQL on the host
 
 The CI stack (Jenkins, the image registry, Trivy) lives on the DEV host.
 That is deliberate: the pipeline builds and pushes images, which is untrusted

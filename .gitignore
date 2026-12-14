@@ -34,3 +34,7 @@ authtoken.txt
 *.njsproj
 *.sln
 *.sw?
+
+# Python bytecode from the docx build scripts
+__pycache__/
+*.pyc

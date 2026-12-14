@@ -21,7 +21,7 @@ intranet_role: "PROD"
 
 # The port the application is served on. It is read from the environment file;
 # this value is used for the readiness check and the report.
-intranet_port: 8093
+intranet_port: 8095
 
 # The database the application talks to. Also from the environment file. The
 # readiness endpoint reports the database name it is actually connected to, so
@@ -37,7 +37,7 @@ intranet_service_name: hku-intranet.service
 # list is in the RUNBOOK, Section 4.2. It holds the client secret and the
 # cookie secret, so it stays on the host at mode 0600 and NEVER travels to
 # Jenkins.
-intranet_env_file: "/home/rhai/hku-intranet/hku-intranet.env"
+intranet_env_file: "/home/prod/hku-intranet/hku-intranet.env"
 
 # The file the environment file is derived from. For PROD this is the same
 # file (nothing to derive). For DEV and UAT it is THAT SITE's OWN source file
@@ -50,7 +50,7 @@ intranet_env_source: "{{ intranet_env_file }}"
 # container runs as uid 1000 (`bun`), and rootless podman maps that to a
 # subuid, so the host directory has to be world-writable — the RUNBOOK
 # sanctions this for rootless installs (Section 4.4).
-intranet_backups_dir: "/home/rhai/hku-intranet/backups"
+intranet_backups_dir: "/home/prod/hku-intranet/backups"
 
 # The image the site must KEEP. The repository it belongs to, so every
 # superseded image of the same application can be removed after the rollout.

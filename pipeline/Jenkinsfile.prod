@@ -89,10 +89,10 @@
 //   /buildWithParameters works from the very first run.
 //
 //   The PROD site needs the same treatment as UAT and DEV: its own
-//   environment file at /home/rhai/hku-intranet/env.list (mode 0600, owned
-//   by rhai) carrying DB_NAME=engg_intranet and DB_USER=engg_prod, the
-//   pipeline's SSH key in /home/rhai/.ssh/authorized_keys, python3.9, its
-//   OWN PostgreSQL container, and the port 8093 open. All of that is done
+//   environment file at /home/prod/hku-intranet/env.list (mode 0600, owned
+//   by prod) carrying DB_NAME=engg_intranet and DB_USER=engg_prod, the
+//   pipeline's SSH key in /home/prod/.ssh/authorized_keys, python3, its
+//   OWN PostgreSQL container, and the port 8095 open. All of that is done
 //   by sites/prod/install.sh — see sites/prod/README.md.
 //
 // ============================================================================
@@ -128,7 +128,7 @@ pipeline {
         // three separate hosts with three separate databases, so a UAT
         // session cannot touch production data even in principle.
         PROD_HOST     = '192.168.147.112'
-        PROD_PORT     = '8093'
+        PROD_PORT     = '8095'
         PROD_DB       = 'engg_intranet'
     }
 

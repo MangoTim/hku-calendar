@@ -10,20 +10,20 @@ Jenkinsfile:
 ```
 a push ─▶ [ pipeline-dev ] ──▶ registry (192.168.147.110:8082)
            code scan → build → push → image scan → DEV
-           (Trivy,     (podman)  (registry)  (Trivy   .110:8096
+           (Trivy,     (podman)  (registry)  (Trivy   .110:8095
             bun audit)                       only)   engg_..._dev
            DEV only — the inner loop. No UAT, no promotion record.
 
 a human ─▶ [ pipeline-uat ] ──▶ the same file, one parameter different
            code scan → build → push → image scan → DEV → UAT → record the promotion
-                                                              .111:8097
+                                                              .111:8095
                                                               engg_..._uat
                                                             │
                                    the human tests UAT      │
                                                             ▼
                             [ pipeline-prod ]  ──▶ PROD
                             load the record → verify → APPROVAL → deploy
-                                                           .112:8093
+                                                           .112:8095
                                                            engg_intranet
 ```
 
@@ -95,9 +95,9 @@ Three hosts, three databases, three of everything.
 
 | Host | What it is | What runs there |
 |---|---|---|
-| `192.168.147.110` | **DEV + CI** | the intranet container on `:8096`, its own PostgreSQL, plus Jenkins (`:8081`) and the image registry (`:8082`) |
-| `192.168.147.111` | **UAT** | the intranet container on `:8097` and its own PostgreSQL |
-| `192.168.147.112` | **PROD** | the intranet container on `:8093` and its own PostgreSQL |
+| `192.168.147.110` | **DEV + CI** | the intranet container on `:8095`, its own PostgreSQL, plus Jenkins (`:8081`) and the image registry (`:8082`) |
+| `192.168.147.111` | **UAT** | the intranet container on `:8095` and its own PostgreSQL |
+| `192.168.147.112` | **PROD** | the intranet container on `:8095` and its own PostgreSQL |
 
 **ONE PostgreSQL per host, not one server with three databases.** Each host
 runs its own database container, with its own role and its own password.
@@ -144,8 +144,8 @@ gates are the only difference between them.
 | `Push to Registry` | `podman push`, then proves the pushed digest is the scanned digest | |
 | `Image Scan` | Trivy only: the Containerfile's own configuration (DS002 — the image must not run as root) and the `USER` of the image that was actually built, then Trivy on the library tree (sorted by `scripts/trivy_scope.py`) and on the OS packages | **hard gate** |
 | `Deploy & Verify` | boots the image once on the CI host, against a throwaway database, to prove it starts | |
-| `Deploy DEV (Database & Application)` | Ansible → `.110:8096`, then checks the database it is connected to | |
-| `Deploy UAT (Database & Application)` | Ansible → `.111:8097`, then checks the database it is connected to | *UAT job only* |
+| `Deploy DEV (Database & Application)` | Ansible → `.110:8095`, then checks the database it is connected to | |
+| `Deploy UAT (Database & Application)` | Ansible → `.111:8095`, then checks the database it is connected to | *UAT job only* |
 | `Record Promotion` | writes what was deployed — image, digest, app commit, UAT endpoint — to a file under `JENKINS_HOME` | *UAT job only* |
 
 The DEV job stops after `Deploy DEV`. It never reaches UAT and never writes a
@@ -170,7 +170,7 @@ would have collided, and each has its own answer:
 | Thing | The answer |
 |---|---|
 | container names | `...-${JOB_NAME}-${BUILD_NUMBER}`, so `hku-trivy-1` cannot be claimed twice |
-| the verify ports | the UAT job takes 8094/55432, the DEV job 8095/55433 |
+| the verify ports | the UAT job takes 8094/55432, the DEV job 8096/55433 |
 | the image tag | the DEV job's tag ends in `-dev` — `v1.1.28102601-dev` |
 | the DEV host | the DEV deploy takes a file lock (`flock`) — there is no `lock` step on this controller, and both jobs share the controller's volume |
 
@@ -182,7 +182,7 @@ would have collided, and each has its own answer:
 | `Load Promotion Record` | reads the record the UAT job wrote; fails if there is none | |
 | `Verify Promotion` | the tag still points at the tested bytes · UAT is still running that image · the record is not too old | **hard gate** |
 | `Manual Approval` | a human decides whether production gets it | **human gate** |
-| `Deploy PROD (Database & Application)` | Ansible → `.112:8093`, then checks the database it is connected to | |
+| `Deploy PROD (Database & Application)` | Ansible → `.112:8095`, then checks the database it is connected to | |
 
 This job has **no `triggers` block**, so a push can never start it. It
 never builds and never pushes: the tag comes from the record.
@@ -324,9 +324,9 @@ UAT build number the bytes came from:
   image    : 192.168.147.110:8082/hku-intranet:v1.1.30112601
   digest   : sha256:...
   app      : https://github.com/MangoTim/hku-calendar.git @ <commit>
-  UAT      : http://192.168.147.111:8097/   (health ok, database engg_intranet_uat)
+  UAT      : http://192.168.147.111:8095/   (health ok, database engg_intranet_uat)
   UAT build: #14   (recorded 2026-11-30T16:40:12+08:00)
-  PROD     : http://192.168.147.112:8093/
+  PROD     : http://192.168.147.112:8095/
 ```
 
 `input` is **core Jenkins** — no plugin is needed. `submitter` is deliberately
@@ -378,11 +378,11 @@ Not just a database name:
 | | DEV | UAT | PROD |
 |---|---|---|---|
 | host | `192.168.147.110` | `192.168.147.111` | `192.168.147.112` |
-| user | `dev` | `uat` | `rhai` |
+| user | `dev` | `uat` | `prod` |
 | container | `hku-intranet-dev` | `hku-intranet-uat` | `hku-intranet` |
 | systemd user unit | `hku-intranet-dev.service` | `hku-intranet-uat.service` | `hku-intranet.service` |
-| port | 8096 | 8097 | 8093 |
-| environment file | `/home/dev/hku-intranet/hku-intranet-dev.env` | `/home/uat/hku-intranet/hku-intranet-uat.env` | `/home/rhai/hku-intranet/hku-intranet.env` |
+| port | 8095 | 8095 | 8095 |
+| environment file | `/home/dev/hku-intranet/hku-intranet-dev.env` | `/home/uat/hku-intranet/hku-intranet-uat.env` | `/home/prod/hku-intranet/hku-intranet.env` |
 | database | `engg_intranet_dev` | `engg_intranet_uat` | `engg_intranet` |
 | database role | `engg_dev` | `engg_uat` | `engg_prod` |
 | database password | its own | its own | its own |
