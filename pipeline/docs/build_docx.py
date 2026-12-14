@@ -69,6 +69,10 @@ CODE_FONT = "Consolas"
 
 USABLE_CM = 16.6  # A4 minus 2.2cm margins
 
+# The `<!-- center -->` marker becomes a paragraph of its own, and the
+# paragraph after it is centred.
+CENTER_SENTINEL = "@@CENTER@@"
+
 
 # ------------------------------------------------------------- xml helpers ---
 def _shade(element, fill: str) -> None:
@@ -356,6 +360,7 @@ class Builder:
     def __init__(self, doc: Document):
         self.doc = doc
         self.quote_depth = 0
+        self.center_next = False
 
     # -- headings
     def heading(self, level: int, text: str) -> None:
@@ -377,10 +382,18 @@ class Builder:
 
     # -- paragraph
     def para(self, text: str, indent: float = 0.0, color=None) -> None:
+        # the "<!-- center -->" marker arrives as a sentinel paragraph; it
+        # centres the paragraph that comes after it and prints nothing.
+        if text.strip() == CENTER_SENTINEL:
+            self.center_next = True
+            return None
         par = self.doc.add_paragraph()
         parse_inline(par, text, base_color=color)
         if indent:
             par.paragraph_format.left_indent = Cm(indent)
+        if self.center_next:
+            par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            self.center_next = False
         if self.quote_depth:
             shade_paragraph(par, HEX_QUOTE_BG)
             paragraph_borders(par, left=(18, HEX_QUOTE_BAR))
@@ -695,6 +708,12 @@ def read_cover_meta(md: str):
 
     body = re.sub(r"<!--\s*cover-meta:\s*(.*?)\s*-->", meta_row, body)
     body = re.sub(r"<!--\s*cover-[a-z-]+:.*?-->\s*", "", body, flags=re.S)
+
+    # The `<!-- center -->` marker is not a cover marker: it stays in the
+    # body and centres the paragraph that follows it. The blank lines around
+    # the sentinel keep it a paragraph of its own — without them the marker
+    # and the paragraph it centres would be joined into one.
+    body = re.sub(r"<!--\s*center\s*-->", "\n\n%s\n\n" % CENTER_SENTINEL, body)
 
     return fields, rows, body
 

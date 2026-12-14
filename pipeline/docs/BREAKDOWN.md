@@ -1,7 +1,9 @@
-<!-- title: HKU Ubuntu Intranet — Milestone Breakdown -->
-<!-- subtitle: 14 December 2026 — the first-boot packages, the repository patches and the image test -->
-<!-- meta: Hosts | {DEV_HOST} / {UAT_HOST} / {PROD_HOST} -->
-<!-- meta: Version | 1.0  ·  11 December 2026 -->
+<!-- cover-title: HKU Ubuntu Intranet — Milestone Breakdown -->
+<!-- cover-subtitle: 14 December 2026 — the first-boot packages, the repository patches, the image test and the Gitea server -->
+<!-- cover-meta: Hosts | {DEV_HOST} / {UAT_HOST} / {PROD_HOST} -->
+<!-- cover-meta: Version | 1.1  ·  14 December 2026 -->
+<!-- cover-meta: Source control | Gitea on {DEV_HOST}:{GITEA_PORT} — the four seeded repositories -->
+<!-- cover-meta: CI band | Jenkins 8081 · image registry 8082 · Gitea 8083 -->
 
 <!-- center -->
 **Statement of Confidentiality**
@@ -19,6 +21,7 @@ The information contained in this document may prejudice HKU if abused. Rainbow 
 | Version | Amendment Date | Description | Author |
 |---|---|---|---|
 | 1.0 | 11 December 2026 | Initial. Breaks the 14 December milestone into the commands to run and the elements that must be in place first. | Rainbow Tech |
+| 1.1 | 14 December 2026 | Adds the Gitea server on the CI host — the installer, the repository seed, and the source control the on-site build reads instead of github.com. | Rainbow Tech |
 
 # 1. System-Wide Information
 
@@ -46,9 +49,12 @@ The pipeline itself is the **16 December** milestone. This document stops at the
 | install the packages on the three hosts | Rainbow Tech | Rainbow Tech |
 | run the image test on the CI host | Rainbow Tech | Rainbow Tech |
 | merge the four repository patches | Rainbow Tech | already merged |
+| install and seed the Gitea server | Rainbow Tech | Rainbow Tech |
 | build, scan and deploy the application | the pipeline | the pipeline |
 
 Rainbow Tech never asks HKU to install podman, never asks HKU to run an installer, and never asks HKU to write a pipeline file. HKU provides an environment and three decisions; we provide the pipeline.
+
+The Gitea server is on our side of the line for the same reason. It is the source control the delivered pipeline reads, and a source control that the customer has to install, seed and keep alive is a source control that will be down on the day of the demo.
 
 # 2. Operation Environment
 
@@ -61,6 +67,16 @@ Rainbow Tech never asks HKU to install podman, never asks HKU to run an installe
 | PROD | {PROD_HOST} | {PROD_USER} | serves the PROD site | 8095 |
 
 The lab values are `192.168.147.110`, `192.168.147.111` and `192.168.147.112`, with the users `dev`, `uat` and `prod`. Replace every `{...}` placeholder with HKU's own values before running the commands.
+
+The CI band listens on three ports of the CI host, and only the CI host:
+
+| port | what | who reads it |
+|---|---|---|
+| 8081 | Jenkins | the developers, and the browser |
+| 8082 | the image registry | the pipeline, and the site hosts when they pull |
+| 8083 | the Gitea server | the pipeline, when it checks the source out |
+
+`{GITEA_HOST}` is the CI host and `{GITEA_PORT}` is 8083. The site hosts do not need 8083: they pull *images* from the registry, and only the CI host reads the *source*.
 
 The CI host is deliberately the same machine as the DEV site. Building and pushing images is untrusted work, so it must not sit on the host that holds production data.
 
@@ -88,7 +104,8 @@ Element 8 returns **401** when it works. That is the correct answer for an unaut
 | `podman` | yes | yes | 5.7.0 on Ubuntu 26.04 |
 | `uidmap` | yes | yes | arrives with podman as a *Recommends* — never use `--no-install-recommends` |
 | `python3` | yes | yes | already present, 3.14 |
-| `curl`, `openssl`, `ssh-keygen`, `git` | yes | no | the CI installer refuses to continue if any is missing |
+| `curl`, `openssl`, `ssh-keygen` | yes | no | the CI installer refuses to continue if any is missing |
+| `git` | yes | no | the Gitea installer and the repository seed both refuse to continue without it |
 | `iputils-arping` | no | only if the CI address is contested | used only by the ARP pin |
 
 `rsync` is **not** needed on the site hosts. The pipeline copies files with Ansible's `copy` module.
@@ -205,7 +222,8 @@ unqualified-search-registries are defined in "/etc/containers/registries.conf"
 This is not a test artefact — the application Containerfile says `FROM oven/bun:${BUN_VERSION}`, so the build fails the same way. Remove any existing active lines first, because the file is TOML and a duplicate key is a parse error:
 
 ```
-sudo sed -i -E '/^[[:space:]]*(short-name-mode|unqualified-search-registries)[[:space:]]*=/d' /etc/containers/registries.conf
+sudo sed -i -E '/^[[:space:]]*(short-name-mode|unqualified-search-registries)[[:space:]]*=/d' \
+    /etc/containers/registries.conf
 sudo tee -a /etc/containers/registries.conf > /dev/null <<'EOF'
 unqualified-search-registries = ["docker.io"]
 short-name-mode = "permissive"
@@ -280,7 +298,40 @@ Two things are already handled and need no change:
 | SELinux → AppArmor | the installer detects the missing `semanage`, warns and skips the labelling; the `:z` mount option becomes a no-op |
 | the short image names | the installer already writes `short-name-mode`; only the search list was missing |
 
-## 3.10 Step 10 — Acceptance criteria
+## 3.10 Step 10 — The Gitea server and the repository seed
+
+**Owner: Rainbow Tech. Run on: the CI host.**
+
+The pipeline has to check the application out from somewhere, and it cannot be github.com. On the customer's network the build must not depend on an external SaaS being reachable, and the source of an intranet must sit inside the intranet's own infrastructure. So the source control is a **Gitea server on the CI host**, on port **8083**, beside Jenkins on 8081 and the registry on 8082.
+
+It is a single container and one volume, which is the smallest thing that can be a git server. It is the **community** edition: the Enterprise edition refuses SQLite, wants a MySQL or PostgreSQL provisioned first, and asks for a licence for its own features. None of that is needed for a handful of repositories.
+
+**The source arrives as a bundle we carry on site.** On our machine, `ci/make-repo-bundles.sh` writes one bundle per repository and a manifest, and checksums them. On the CI host, `ci/seed-repos.sh` turns each bundle into **one squashed root commit** and pushes it, with the tag `v1.0-handover` that marks the state that was tested. A bundle is a single file that carries the whole history, so the seed works with **no route to the internet** — which is the point.
+
+```
+cd pipeline-dev/ci
+sudo bash install-gitea.sh
+sudo bash seed-repos.sh
+```
+
+The order matters, and it is the order above: `install-gitea.sh` creates the server, the administrator, the service account and the token, and `seed-repos.sh` needs all three.
+
+What ends up on the server:
+
+| repository | what it holds |
+|---|---|
+| `kgadmin/webapp-t` | the application |
+| `devt/webapp-dev` | the DEV tier — the CI band, the DEV site, the intranet application |
+| `devt/webapp-uat` | the UAT tier — the UAT site and the promotion record it writes |
+| `devt/webapp-prod` | the PROD tier — the PROD site and the promotion job |
+
+Each carries **one squashed commit**, tagged `v1.0-handover`. The squash is the *seed*, not the policy: after the tag the repositories carry normal history, so HKU's first push is a fast-forward and they can contribute back. Under a permanent squash convention their push would be refused for unrelated histories and they would never be able to.
+
+The service account `hku-ci` holds a token, and the token is the **only** thing the pipeline needs to read the source. It lands in `/etc/hku-ci/gitea-token.txt`, mode 0600, and enters Jenkins as a credential called `gitea-scm` — it never appears in a job definition, in a build log or in the promotion record.
+
+The three scripts live in `pipeline-dev/ci/` — the repository that owns the CI host tooling — and `apply-job.sh` in the other two repositories reads the server address that the installer writes, so all three tiers read the same server with the same account.
+
+## 3.11 Acceptance criteria
 
 The milestone is met when every line below is true.
 
@@ -293,6 +344,8 @@ The milestone is met when every line below is true.
 | 5 | the rootless container runs and prints `rootless OK` | section 3.8 |
 | 6 | the five repository patches are merged and pushed | section 3.9 |
 | 7 | all three sites answer on 8095 | `curl -s http://192.168.147.11{0,1,2}:8095/health/ready` |
+| 8 | the Gitea server answers on {GITEA_PORT} | `curl -s http://{GITEA_HOST}:{GITEA_PORT}/api/v1/version` |
+| 9 | the four repositories exist and carry the `v1.0-handover` tag | `git ls-remote` against each of them, section 3.10 |
 
 # 4. The Milestones Ahead
 
@@ -300,6 +353,7 @@ The milestone is met when every line below is true.
 |---|---|---|
 | 2026-12-11 | the three Ubuntu VMs exist, connected, with the right address, route, DNS and SSH | done |
 | **2026-12-14** | **the first-boot packages on all three hosts, the image test on the CI host, and the four repository patches merged** | **this document** |
+| 2026-12-14 | the Gitea server installed on the CI host and the four repositories seeded — the source control the on-site build reads | this document |
 | 2026-12-16 | the CI host is a working DEV host — Jenkins, the registry, Trivy, and the DEV site answering on 8095 | the pipeline |
 | 2026-12-21 | the UAT host answers on 8095 and the PROD host on 8095 | the pipeline |
 
@@ -316,3 +370,6 @@ The order matters. The CI host comes first, because it is where the images are b
 | 5 | a duplicate key in `registries.conf` | podman refuses to start at all — the file is TOML | section 3.7 |
 | 6 | the CI host's address is contested on the LAN | about half the image pulls fail, and the address resolves to the wrong machine | the ARP pin, on the two site hosts only |
 | 7 | an IPv6 default route with nothing behind it | `apt` hangs and looks like a network outage | element 4 in section 2.2 |
+| 8 | a Gitea older than 1.27.1 | CVE-2026-60004, a **pre-authentication** remote code execution: a malicious repository can run code on the server while it is being viewed | the version is pinned in `ci/install-gitea.sh`; mirror the image into the local registry for an air-gapped site |
+| 9 | the SQLite database left inside the container filesystem, or the volume owned by root | the database and the repositories are lost when the container is recreated, or the server dies with *"permission denied"* on the database | the `/data` directory is a named volume, handed to uid 1000 before the first start |
+| 10 | the service-account token reaching the promotion record | the record is written into the build workspace and read by the next tier, and the token travels with it | the token lives in `/etc/hku-ci/gitea-token.txt`, mode 0600, and enters Jenkins only as a credential |

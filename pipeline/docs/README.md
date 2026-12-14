@@ -49,6 +49,8 @@ for what the pipeline does, and the picture is how it is explained.
 | `FROM-ZERO.md` → `FROM-ZERO.docx` | the day-one guide — the same path, with the reasoning and the trap table |
 | `COMMAND-SHEET.md` → `COMMAND-SHEET.docx` | the operating sheet — every command, in order, for `.110` / `.111` / `.112` |
 | `UBUNTU-DEPLOY.md` → `UBUNTU-DEPLOY.docx` | the Ubuntu 24.04 platform layer — every value to type into vSphere, the installer and the first-boot console, then the DEV / UAT / PROD use case |
+| `BREAKDOWN.md` → `BREAKDOWN.docx` | the 14 December milestone — the first-boot packages, the repository patches, the image test and the Gitea server |
+| `SITE-PREP.md` → `SITE-PREP.docx` | **the customer-facing input sheet** — the six things that must be true, the three decisions, the firewall ports, and the day itself |
 
 The `.docx` files are **generated**. The `.md` is the source of truth; edit it
 and re-run the builder. Never edit the `.docx` by hand.
@@ -59,6 +61,8 @@ python build_docx.py SETUP-CHEATSHEET.md   # -> SETUP-CHEATSHEET.docx
 python build_docx.py FROM-ZERO.md         # -> FROM-ZERO.docx
 python build_docx.py COMMAND-SHEET.md     # -> COMMAND-SHEET.docx
 python build_docx.py UBUNTU-DEPLOY.md     # -> UBUNTU-DEPLOY.docx
+python build_docx.py BREAKDOWN.md         # -> BREAKDOWN.docx
+python build_docx.py SITE-PREP.md         # -> SITE-PREP.docx
 python verify_docx.py                     # zip validity, code overflow, content coverage
 ```
 
@@ -69,3 +73,6 @@ The builder reads the cover from HTML comments at the top of the `.md`:
 <!-- cover-subtitle: Command Sheet — .110 / .111 / .112 -->
 <!-- cover-meta: Hosts | 192.168.147.110 (DEV + CI) · .111 (UAT) · .112 (PROD) -->
 ```
+
+One further marker is understood: `<!-- center -->` centres the paragraph that
+follows it. `BREAKDOWN.md` uses it for the statement of confidentiality.

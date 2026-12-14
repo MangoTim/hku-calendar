@@ -7,7 +7,8 @@
 <!-- cover-meta: Companion | UBUNTU-DEPLOY.md — the input sheet and the DEV / UAT / PROD use case -->
 <!-- cover-meta: Lab | 192.168.147.110 (DEV + CI) · .111 (UAT) · .112 (PROD) — the rehearsal these steps were proven on -->
 <!-- cover-meta: Network | 192.168.128.0/17 · gateway 192.168.128.1 · DNS 8.8.8.8 · domain intranet.hku -->
-<!-- cover-meta: Date | 2026-12-11 -->
+<!-- cover-meta: Source control | Gitea on the CI host (8083) — installed and seeded by Rainbow Tech -->
+<!-- cover-meta: Date | 2026-12-14 -->
 
 # SITE PREP — what HKU does before the on-site session
 
@@ -35,7 +36,9 @@ setting is the one thing that cannot be fixed without rebuilding.
    test the sites.
 5. **The image policy is decided**: can the machines reach Docker Hub, or
    must the base images be brought in as files.
-6. **The source repository is decided**: public GitHub, or HKU's own GitLab.
+6. **The source control is settled**: a Gitea server on the CI host, which
+   **we install and seed**. If HKU already runs a git server of its own, we
+   point the pipeline at that instead.
 
 Everything else on the day is mechanical, and it is written down.
 
@@ -47,6 +50,7 @@ falls to the customer:
 | | |
 |---|---|
 | install podman, firewalld, ansible | **we do that, on the day** |
+| install or seed the Gitea server | **we do that, on the day** |
 | run `install.sh` on the site hosts | **we do that, on the day** |
 | build, scan or push any image | **the pipeline does that** |
 | write a Jenkinsfile, a Dockerfile, a playbook | **already written** |
@@ -104,7 +108,7 @@ The right-hand column is for HKU to fill in.
 
 | # | what | the lab's value | HKU's value | why it matters |
 |---|---|---|---|---|
-| 22 | the source repository | public GitHub | | see §3 — public GitHub, or HKU's GitLab |
+| 22 | the source control | Gitea on the CI host, `8083` | | see §3 — **we install it and seed it**; HKU's own git server also works |
 | 23 | the branch naming | the branch name **is** the version | | a human copies a branch from one tier's repo to the next |
 | 24 | can the machines reach Docker Hub | yes | | see §3 — this decides whether the base images come in as files |
 | 25 | if not: who mirrors them | — | | a named person with a laptop and a USB disk |
@@ -171,11 +175,24 @@ site, from whatever address HKU gives that host.
 
 ### 3.2 Where does the source code live?
 
-| | **A — public GitHub** | **B — HKU's own GitLab** |
+| | **A — Gitea on the CI host** | **B — HKU's own git server** |
 |---|---|---|
-| what changes | the job configuration points at the public repositories | the job configuration points at HKU's GitLab, and the CI host needs an SSH key or a token for it |
+| what changes | nothing — **this is the answer we are building to** | the job configuration points at HKU's server, and the CI host needs an SSH key or a token for it |
 | HKU provides | nothing | a repository, a project, and a deploy key |
-| note | this is how the lab runs today | the lab already proved this pattern on another project |
+| who installs it | **we do** — the server, the account, the token and the seed | HKU does, or we do it against their server |
+| note | the build never depends on github.com being reachable from inside the university network | the lab already proved this pattern on another project |
+
+**Why not github.com.** The pipeline has to check the application out from
+somewhere, and on the customer's network that must not depend on an external
+SaaS being reachable — and the source of an intranet should sit inside the
+intranet's own infrastructure. So the source control is a Gitea server on the
+CI host, on port **8083**, beside Jenkins on 8081 and the registry on 8082.
+
+It is one container and one volume, which is the smallest thing that can be a
+git server, and it is the **community** edition: the Enterprise edition
+refuses SQLite, wants a database provisioned first, and asks for a licence.
+The four repositories arrive **as bundles we carry on site**, so the seed
+works with no route to the internet at all.
 
 Each tier — DEV, UAT, PROD — is **its own repository**, and each carries its
 own committed copy of the application. Promoting a release means a human
@@ -219,6 +236,7 @@ start, or we open them and hit a wall.
 | 22 | all three | the administrator's machine, and the CI host | SSH — the pipeline deploys the sites |
 | 8081 | the CI host | the administrator's machine | the Jenkins UI |
 | 8082 | the CI host | the two site hosts | the image registry — **the site hosts pull from here** |
+| 8083 | the CI host | the CI host itself | the Gitea server — **the pipeline checks the source out from here** |
 | 8095 | the DEV host | the administrator's machine | the DEV site |
 | 8095 | the UAT host | the administrator's machine | the UAT site |
 | 8095 | the PROD host | the administrator's machine | the PROD site |
@@ -227,6 +245,10 @@ start, or we open them and hit a wall.
 Two port ranges are opened by the build itself, on the CI host only, for a
 throwaway instance used to verify an image before it is deployed. They do not
 need to be pre-approved.
+
+The Gitea server is the one that is **not** opened to the site hosts. Only the
+CI host reads the source; the site hosts pull *images* from the registry on
+8082, and never need the source at all.
 
 ## 5. The day itself
 
@@ -251,12 +273,13 @@ Each step has a check that must pass before the next one starts.
 | 2 | the firewall and the container runtime | `firewall-cmd --state` is running, `podman --version` answers |
 | 3 | the rootless id ranges | `/etc/subuid` lists the site user |
 | 4 | the CI host on the DEV box | Jenkins answers on `:8081`, the registry on `:8082` |
-| 5 | the site hosts | each site's own PostgreSQL container is up, on loopback only |
-| 6 | the pipeline SSH key | the CI host can reach each site without a password |
-| 7 | the first build | an image appears in the registry, and the DEV site answers on `:8095` |
-| 8 | promote to UAT | the UAT site answers on `:8095`, and a promotion record is written |
-| 9 | promote to PROD | the PROD site answers on `:8095`, and it is running the bytes UAT tested |
-| 10 | handback | the documents, the credentials, the runbook |
+| 5 | the Gitea server | it answers on `:8083`, and the four repositories carry the `v1.0-handover` tag |
+| 6 | the site hosts | each site's own PostgreSQL container is up, on loopback only |
+| 7 | the pipeline SSH key | the CI host can reach each site without a password |
+| 8 | the first build | an image appears in the registry, and the DEV site answers on `:8095` |
+| 9 | promote to UAT | the UAT site answers on `:8095`, and a promotion record is written |
+| 10 | promote to PROD | the PROD site answers on `:8095`, and it is running the bytes UAT tested |
+| 11 | handback | the documents, the credentials, the runbook |
 
 ### 5.3 The rule for the day
 
@@ -278,7 +301,8 @@ This is our side of the list, and HKU can hold us to it.
 | 2 | the supply-chain section in `UBUNTU-DEPLOY.md` — where the images come from, and what HKU is *not* promised | ☐ |
 | 3 | a full dry run on the lab — build, scan, promote DEV → UAT → PROD, on **Ubuntu**, from a clean set of VMs | ☐ |
 | 4 | the air-gapped image bundle, if §3.1 comes out as option B | ☐ |
-| 5 | these two documents, as `.docx`, delivered to HKU | ☐ |
+| 5 | the four repository bundles, and the Gitea image, ready to carry on site — the seed needs no route to the internet | ☐ |
+| 6 | these two documents, as `.docx`, delivered to HKU | ☐ |
 
 The dry run in item 3 is the important one. It is the proof that the recipe
 works end to end on Ubuntu, before it is attempted on someone else's
@@ -289,9 +313,10 @@ network. **A dry run that has not been done is a guess.**
 | | |
 |---|---|
 | the running lab | three hosts, the pipeline, and the three tiers — DEV, UAT and PROD — with their own databases |
+| the source control | a Gitea server on the CI host with the four repositories seeded, the `hku-ci` service account, and the `v1.0-handover` tag |
 | the documents | `UBUNTU-DEPLOY.md` (the input sheet and the use case), `SITE-PREP.md` (this one), `FROM-ZERO.md` (the build guide), `SETUP-CHEATSHEET.md` (the build sheet), `COMMAND-SHEET.md` (every command) |
-| the repositories | the three tier repositories, and the site bundles |
-| the accounts | the site users, the Jenkins administrator, and the registry |
+| the repositories | the three tier repositories and the application repository, seeded into the Gitea server, and the site bundles |
+| the accounts | the site users, the Jenkins administrator, the registry, and the Gitea owner accounts |
 | the knowledge | the runbook, so that HKU can rebuild a host without us |
 
 Nothing is left behind that only we understand. If a host dies, HKU rebuilds
@@ -307,11 +332,11 @@ it from the document — that is what the documents are for.
   ☐ three VMs, static IPs      ☐ console for all three    ☐ verify the network
   ☐ netmask / gateway / DNS    ☐ the credentials          ☐ firewall + podman
   ☐ dev / uat / prod users     ☐ firewall changes         ☐ CI host on the CI box
-  ☐ the ports (§4)             ☐ a browser                ☐ site hosts + databases
-  ☐ Docker Hub, or images      ☐ the images (if offline)  ☐ first build → DEV
-  ☐ GitHub, or HKU's GitLab                                 ☐ promote UAT, PROD
-  ☐ a Jenkins admin account                                ☐ handback
-  ☐ a notification mailbox
+  ☐ the ports (§4)             ☐ a browser                ☐ Gitea + the four repos
+  ☐ Docker Hub, or images      ☐ the images (if offline)  ☐ site hosts + databases
+  ☐ HKU's own GitLab, if any                              ☐ first build → DEV
+  ☐ a Jenkins admin account                                ☐ promote UAT, PROD
+  ☐ a notification mailbox                                ☐ handback
 ```
 
 ## Appendix B — the one-line answer to "do we have to run anything?"
